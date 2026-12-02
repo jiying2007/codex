@@ -128,7 +128,7 @@ def _stop(process, grace=2):
     return process.returncode
 
 
-def exercise_command_sandbox(connection, timeout):
+def exercise_command_sandbox(connection, timeout, diagnostic=False):
     """Use only synthetic bytes and fixed argv in a disposable outer sandbox.
 
     The controller exposes no command/exec entry to Feishu. This is a native
@@ -158,6 +158,9 @@ def exercise_command_sandbox(connection, timeout):
             "sandboxPolicy":policy,"timeoutMs":10000,"outputBytesCap":4096,
         },request_id="command-"+mode,timeout=min(timeout,15))
         if not isinstance(result,dict) or type(result.get("exitCode")) is not int or result["exitCode"]!=0:
+            if diagnostic and isinstance(result,dict):
+                print("native_command_diagnostic="+json.dumps({"mode":mode,"exit_code":result.get("exitCode"),
+                    "stderr":str(result.get("stderr",""))[-2048:]}),file=sys.stderr)
             raise ProbeError("native_command_execution_failed_"+mode)
         try:
             observed = json.loads(result["stdout"])
@@ -188,7 +191,7 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                         session.initialize(timeout=timeout)
                         session.open_thread(cwd="/work", model="gpt-5.4", provider=provider,
                                             mode=exercise_mode, timeout=timeout)
-                        command_observations = exercise_command_sandbox(connection,timeout) if exercise_sandbox else None
+                        command_observations = exercise_command_sandbox(connection,timeout,diagnostic) if exercise_sandbox else None
                         session.release_thread(timeout=timeout)
                         result = {"initialize": True, "isolated_thread_created": True,
                                   "thread_released": True,
