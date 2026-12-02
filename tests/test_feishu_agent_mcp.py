@@ -126,22 +126,28 @@ class FeishuAgentMCPTests(unittest.TestCase):
         self.assertEqual(first["id"], job.task_id)
         self.assertEqual("queued", self.intake().get_task(first["id"])["status"])
 
-    def test_cancel_only_queued_not_running_or_foreign_user(self) -> None:
+    def test_cancel_queued_and_running_only_for_exact_local_task(self) -> None:
         intake = self.intake()
         queued = intake.submit_task("codex", "explain", "解释", "case-000004")
-        self.assertTrue(intake.cancel_queued_task(queued["id"])["queued_cancelled"])
-        self.assertEqual("canceled", intake.get_task(queued["id"])["status"])
-        self.assertFalse(intake.cancel_queued_task(queued["id"])["queued_cancelled"])
+        self.assertEqual("canceled",intake.cancel_task(queued["id"])["status"])
+        self.assertEqual("canceled",intake.cancel_task(queued["id"])["status"])
         self.assertFalse((intake.spool.root / f"{queued['id']}.json").exists())
         self.assertFalse(intake.store.mark_queued_unknown(queued["id"], "StalePoll"))
-        self.assertEqual("canceled", intake.get_task(queued["id"])["status"])
         running = intake.submit_task("codex", "review", "分析", "case-000005")
         self.assertTrue(intake.store.claim_queued(running["id"]))
-        stopped = intake.cancel_queued_task(running["id"])
-        self.assertFalse(stopped["queued_cancelled"])
-        self.assertTrue(stopped["running_cancel_requires_operator"])
-        with self.assertRaisesRegex(feishu_codex_bot.FeishuCodexError, "不属于"):
-            intake.get_task(999999)
+        stopped = intake.cancel_task(running["id"])
+        self.assertEqual("running",stopped["status"])
+        self.assertTrue(stopped["cancel_requested"])
+        self.assertFalse(stopped["execution_effect_reverted"])
+        self.assertTrue(intake.store.cancel_requested(running["id"]))
+        runner=mock.Mock()
+        bot=feishu_codex_bot.FeishuCodexBot(intake.config,mock.Mock(),runner,intake.store)
+        bot._apply_pending_cancellations()
+        runner.cancel_task.assert_called_once_with(running["id"],intake.sender)
+        runner.run.assert_not_called()
+        with self.assertRaisesRegex(feishu_codex_bot.FeishuCodexError,"不属于"):
+            intake.cancel_task(999999)
+        self.assertEqual("missing",intake.store.request_agent_cancel(running["id"],"other",local_only=True))
 
     def test_queue_limit_and_no_implicit_model_process(self) -> None:
         self.policy["queue_size"] = 1
@@ -293,7 +299,7 @@ class FeishuAgentMCPTests(unittest.TestCase):
         self.assertEqual("2025-06-18", hello["result"]["protocolVersion"])
         listing = invoke({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         self.assertEqual(
-            {"submit_task", "get_task", "cancel_queued_task"},
+            {"submit_task", "get_task", "cancel_task"},
             {tool["name"] for tool in listing["result"]["tools"]},
         )
         output = invoke({
