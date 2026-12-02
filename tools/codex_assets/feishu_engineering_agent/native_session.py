@@ -22,7 +22,8 @@ REQUEST_METHODS = frozenset((
     "item/tool/requestUserInput",
     "mcpServer/elicitation/request",
 ))
-MAX_TEXT = 12000
+MAX_TEXT = 48000
+MAX_RESULT_TEXT = 12000
 
 
 class NativeTurnError(RuntimeError):
@@ -73,6 +74,7 @@ class NativeSession:
         self._active_turn = ""
         self._finished = False
         self._requests = {}
+        self._terminal_verified = False
 
     def _call(self, method, params, timeout):
         return self.connection.call(method, params, request_id=uuid.uuid4().hex, timeout=timeout)
@@ -133,7 +135,7 @@ class NativeSession:
     def release_thread(self, timeout=15):
         """Release only our idle or terminal native thread; never delete history."""
         with self._lock:
-            if self.binding is None or (self._used and not self._finished):
+            if self.binding is None or (self._used and not self._terminal_verified):
                 raise NativeTurnError("thread_release_while_running")
             thread_id = self.binding.thread_id
             self._finished = True
@@ -190,7 +192,7 @@ class NativeSession:
             self._requests.pop(key)
         self.connection.respond(token, result, timeout=timeout)
 
-    def run_turn(self, text, *, authorize, on_request, timeout=900):
+    def run_turn(self, text, *, authorize, on_request, on_resolved=None, timeout=900):
         """Run exactly one paid turn; callbacks must be bounded and nonblocking.
 
         on_request(token, params) registers a pending interaction, not an
@@ -232,8 +234,9 @@ class NativeSession:
                     if terminal is not None and acknowledged and started:
                         if ack_status not in ("inProgress", terminal):
                             raise NativeTurnError("terminal_status_mismatch")
+                        self._terminal_verified = True
                         return TurnReceipt(thread_id, self._active_turn, terminal,
-                                           (final_text or fallback_text)[-MAX_TEXT:])
+                                           (final_text or fallback_text)[-MAX_RESULT_TEXT:])
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise NativeTurnError("turn_timeout")
@@ -257,9 +260,13 @@ class NativeSession:
                     if method == "serverRequest/resolved":
                         if not isinstance(params, dict):
                             raise NativeTurnError("invalid_resolved_event")
+                        if params.get("threadId") != thread_id:
+                            continue
                         request_id = params.get("requestId")
                         with self._lock:
                             self._requests.pop((type(request_id), request_id), None)
+                        if on_resolved is not None:
+                            on_resolved(request_id)
                         continue
                     if method == "error":
                         raise NativeTurnError("native_error")
