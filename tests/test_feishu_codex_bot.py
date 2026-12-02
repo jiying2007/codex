@@ -504,7 +504,7 @@ class FeishuCodexBotTest(unittest.TestCase):
         _config, store, _bot, job = self.queued_agent("state-cancel-1")
         task_id = job.task_id
         self.assertEqual("queued", store.task_status(task_id))
-        self.assertTrue(store.cancel_agent_queued(task_id, f"agent:{os.getuid()}"))
+        self.assertEqual("canceled",store.request_agent_cancel(task_id,f"agent:{os.getuid()}",local_only=True))
         self.assertEqual("canceled", store.task_status(task_id))
 
     def test_state_store_creates_private_db_and_refuses_unsafe_existing_state(self) -> None:
