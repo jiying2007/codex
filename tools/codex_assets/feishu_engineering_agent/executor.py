@@ -97,6 +97,9 @@ class EngineeringExecutor:
                                              (latest["root_task_id"],)).fetchone()
                 if sealed is not None or publication is not None:
                     raise FeishuCodexError("该编辑会话已被交付证据或发布意图封存；请另起新话题，避免覆盖已授权版本。")
+            from .attachments import task_has_recalled_input
+            if task_has_recalled_input(connection,latest["task_id"]):
+                raise FeishuCodexError("原生会话曾使用已撤回附件；请另起明确范围的新话题，不自动恢复。")
             previous = latest["task_id"]
         # Cross-mode execution must start a new thread, never resume read-only as edit.
         with contextlib.nullcontext(connection) as db:
@@ -226,6 +229,10 @@ class EngineeringExecutor:
                 or prior["host"]!=socket.gethostname() or prior["codex_home"]!=str(self.config.agent_codex_home)
                 or not prior["root_task_id"]):
             raise FeishuCodexError("上一原生会话未通过精确续接检查")
+        from .attachments import task_has_recalled_input
+        with self.store._connect() as db:
+            if task_has_recalled_input(db,prior["task_id"]):
+                raise FeishuCodexError("原生会话的输入附件已撤回，未恢复。")
         cwd = repo.path
         if job.mode=="edit":
             with self.store._connect() as db:
@@ -311,6 +318,9 @@ class EngineeringExecutor:
         if row["status"] != "completed":
             return "当前任务状态："+row["status"]+"；未宣称完成，不重放模型。"
         with self.store._connect() as db:
+            from .attachments import task_has_recalled_input
+            if task_has_recalled_input(db,row["task_id"]):
+                return "该任务使用过已撤回附件；禁止再次回传其私有结果，既有外部效果仍须人工核对。"
             output = db.execute(
                 "SELECT body,body_sha256 FROM engineering_task_outputs WHERE task_id=? AND expires_at>?",
                 (row["task_id"],int(time.time()))).fetchone()

@@ -133,6 +133,86 @@ class AttachmentTests(unittest.TestCase):
         self.assertFalse(list(self.files.root.iterdir()))
         self.assertTrue(all(r["state"] == "expired" for r in self.files.list_files(self.event, self.topic, self.allowed)))
 
+    def test_recall_before_receipt_and_during_download_never_publishes(self):
+        self.assertEqual([],self.files.recall_message("tenant","chat","om_file"))
+        with self.assertRaisesRegex(files.AttachmentError,"recalled"):
+            self.receive()
+        self.assertFalse(self.downloads)
+        # The same platform message ID in another tenant is independent.
+        other = InboundEvent("feishu_message","tenant2","chat","owner","om_file","附件")
+        identity,state = self.files.receive(other,self.topic,self.allowed,True,self.resource,self.download)
+        self.assertEqual("ready",state)
+        event = InboundEvent("feishu_message","tenant","chat","owner","om_during","附件")
+        @contextlib.contextmanager
+        def recalled(*args):
+            self.files.recall_message("tenant","chat","om_during")
+            yield io.BytesIO(self.payload)
+        with self.assertRaises(files.AttachmentError):
+            self.files.receive(event,"root:om_during",self.allowed,True,self.resource,recalled)
+        self.assertEqual([identity],[p.name for p in self.files.root.iterdir()])
+
+    def test_recalled_file_revokes_new_download_send_snapshot_and_cleanup(self):
+        identity,state = self.receive()
+        self.assertEqual("ready",state)
+        self.files.recall_message("tenant","chat","om_file")
+        self.files.recall_message("tenant","chat","om_file")
+        self.assertEqual("expired",self.files.list_files(self.event,self.topic,self.allowed)[0]["state"])
+        with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.assertEqual([],files.snapshot_inputs(db,self.context(db),"repo"))
+            self.assertEqual(1,db.execute("SELECT COUNT(*) FROM engineering_attachment_recalls").fetchone()[0])
+        command = InboundEvent("feishu_message","tenant","chat","owner","om_recalled_send","/file "+identity)
+        deliver = mock.Mock()
+        with self.assertRaises(files.AttachmentError):
+            self.files.send(command,self.topic,self.allowed,identity,deliver)
+        deliver.assert_not_called()
+        self.files.cleanup()
+        self.assertFalse((self.files.root/identity).exists())
+        with self.assertRaisesRegex(files.AttachmentError,"recalled"):
+            self.receive()
+
+    def test_recall_cancels_only_bound_task_lineage_and_blocks_derived_artifacts(self):
+        identity,_ = self.receive()
+        with self.store._connect() as db:
+            cid = self.context(db)
+            for tid,status,previous in ((1,"completed",0),(2,"running",1),(3,"queued",2),(4,"queued",0)):
+                event_key = "fixture-event-"+str(tid)
+                db.execute("INSERT INTO tasks(id,message_id,sender_open_id,repository,mode,status,created_at,updated_at)"
+                           " VALUES (?,?,?,?,?,?,?,?)",
+                           (tid,"agent:fixture-"+str(tid),"agent:"+str(os.getuid()),"repo","review",status,1,1))
+                db.execute("INSERT INTO engineering_context_events(event_key,context_id,message_id,content_sha256,has_context_note,created_at)"
+                           " VALUES (?,?,?,?,0,?)",(event_key,cid,"om_task_"+str(tid),"a"*64,1))
+                db.execute("INSERT INTO engineering_context_tasks(task_id,context_id,event_key,policy_sha256,sources_sha256,previous_task_id)"
+                           " VALUES (?,?,?,?,?,?)",(tid,cid,event_key,"a"*64,"b"*64,previous))
+            digest = hashlib.sha256(self.payload).hexdigest()
+            db.execute("INSERT INTO engineering_task_attachments VALUES (?,?,?,?)",(1,identity,len(self.payload),digest))
+            artifact = "c"*32
+            db.execute("INSERT INTO engineering_attachments "
+                       "(attachment_id,context_id,tenant,chat,actor,message_id,repository,kind,name,key_sha256,state,size,sha256,created_at,expires_at)"
+                       " VALUES (?,?,?,?,?,?,?,?,?,?,'ready',?,?,?,?)",
+                       (artifact,cid,"tenant","chat","owner","artifact:1:"+artifact,"repo","artifact","report.md",digest,
+                        len(self.payload),digest,1,int(time.time())+3600))
+            db.execute("INSERT INTO engineering_task_artifacts VALUES (?,?)",(1,artifact))
+        self.assertIn(artifact,[x["attachment_id"] for x in self.files.list_files(self.event,self.topic,self.allowed)])
+        stopped = self.files.recall_message("tenant","chat","om_file")
+        self.assertEqual({2,3},{x["id"] for x in stopped})
+        self.assertEqual("completed",self.store.task_status(1))
+        self.assertEqual("running",self.store.task_status(2))
+        self.assertTrue(self.store.cancel_requested(2))
+        self.assertEqual("canceled",self.store.task_status(3))
+        self.assertEqual("queued",self.store.task_status(4))
+        with self.store._connect() as db:
+            self.assertTrue(files.task_has_recalled_input(db,1))
+            self.assertTrue(files.task_has_recalled_input(db,2))
+            self.assertTrue(files.task_has_recalled_input(db,3))
+            self.assertFalse(files.task_has_recalled_input(db,4))
+        self.assertNotIn(artifact,[x["attachment_id"] for x in self.files.list_files(self.event,self.topic,self.allowed)])
+        command = InboundEvent("feishu_message","tenant","chat","owner","om_get_artifact","/file "+artifact)
+        deliver = mock.Mock()
+        with self.assertRaisesRegex(files.AttachmentError,"artifact_input_recalled"):
+            self.files.send(command,self.topic,self.allowed,artifact,deliver)
+        deliver.assert_not_called()
+
     def test_official_resource_uses_exact_message_and_no_redirect(self):
         config = mock.Mock(app_id="cli_fixture", app_secret="fixture-secret")
         class Response(io.BytesIO):
