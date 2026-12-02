@@ -142,6 +142,11 @@ def ensure_schema(db):
             task_id INTEGER NOT NULL REFERENCES tasks(id),
             attachment_id TEXT PRIMARY KEY REFERENCES engineering_attachments(attachment_id)
         );
+        CREATE TABLE IF NOT EXISTS engineering_attachment_recalls (
+            tenant TEXT NOT NULL, chat TEXT NOT NULL, message_id TEXT NOT NULL,
+            recalled_at INTEGER NOT NULL,
+            PRIMARY KEY(tenant,chat,message_id)
+        );
         CREATE TABLE IF NOT EXISTS engineering_attachment_sends (
             event_key TEXT PRIMARY KEY,
             attachment_id TEXT NOT NULL REFERENCES engineering_attachments(attachment_id),
@@ -152,6 +157,19 @@ def ensure_schema(db):
 
 def _exists(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='engineering_attachments'").fetchone() is not None
+
+
+def task_has_recalled_input(db, task_id):
+    """Check the task and its precise native continuation ancestry, not repo-wide."""
+    if not _exists(db):
+        return False
+    return db.execute(
+        "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT x.previous_task_id "
+        "FROM engineering_context_tasks x JOIN lineage l ON x.task_id=l.id WHERE x.previous_task_id>0) "
+        "SELECT 1 FROM lineage l JOIN engineering_task_attachments b ON b.task_id=l.id "
+        "JOIN engineering_attachments a ON a.attachment_id=b.attachment_id "
+        "JOIN engineering_attachment_recalls r ON r.tenant=a.tenant AND r.chat=a.chat AND r.message_id=a.message_id "
+        "LIMIT 1",(task_id,)).fetchone() is not None
 
 
 def _digest(rows):
@@ -219,6 +237,9 @@ class AttachmentStore:
         with self.store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             scope = (event.tenant, event.chat, event.actor)
+            if db.execute("SELECT 1 FROM engineering_attachment_recalls WHERE tenant=? AND chat=? AND message_id=?",
+                          (event.tenant,event.chat,event.event_id)).fetchone():
+                raise AttachmentError("attachment_message_recalled")
             existing = db.execute(
                 "SELECT a.*,c.topic FROM engineering_attachments a JOIN engineering_contexts c "
                 "ON a.context_id=c.context_id WHERE a.tenant=? AND a.chat=? AND a.actor=? AND a.message_id=?",
@@ -346,6 +367,40 @@ class AttachmentStore:
                            (identity,))
             raise AttachmentError("附件接收失败；未启动模型，请核对权限或重新发送新消息。") from None
 
+    def recall_message(self, tenant, chat, message_id):
+        """Trusted platform event. Persist the tombstone before any stop signal.
+
+        Running effects are not undone. A pending download cannot publish ready
+        bytes after the transaction; queued and active descendants of the
+        exact input are stopped. The same event is idempotent.
+        """
+        for value,field in ((tenant,"tenant"),(chat,"chat"),(message_id,"message_id")):
+            _check_id(value,field)
+        now = int(time.time())
+        with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO engineering_attachment_recalls VALUES (?,?,?,?)",
+                       (tenant,chat,message_id,now))
+            db.execute("UPDATE engineering_attachments SET expires_at=MIN(expires_at,?),"
+                       "state=CASE WHEN state='receiving' THEN 'failed' ELSE state END "
+                       "WHERE tenant=? AND chat=? AND message_id=? AND kind IN ('file','image')",
+                       (now,tenant,chat,message_id))
+            affected = list(db.execute(
+                "WITH RECURSIVE affected(id) AS ("
+                "SELECT b.task_id FROM engineering_task_attachments b JOIN engineering_attachments a "
+                "ON a.attachment_id=b.attachment_id WHERE a.tenant=? AND a.chat=? AND a.message_id=? "
+                "AND a.kind IN ('file','image') UNION "
+                "SELECT x.task_id FROM engineering_context_tasks x JOIN affected a ON x.previous_task_id=a.id) "
+                "SELECT t.id,t.status,t.sender_open_id FROM affected a JOIN tasks t ON t.id=a.id "
+                "WHERE t.status IN ('queued','running')",(tenant,chat,message_id)))
+            for row in affected:
+                if row["status"]=="queued":
+                    db.execute("UPDATE tasks SET status='canceled',error_kind='AttachmentRecalled',updated_at=? "
+                               "WHERE id=? AND status='queued'",(now,row["id"]))
+                else:
+                    db.execute("INSERT OR IGNORE INTO task_cancel_requests VALUES (?,?)",(row["id"],now))
+            return [dict(row) for row in affected]
+
     def abandon_reservation(self, identity):
         with self.store._connect() as db:
             db.execute("UPDATE engineering_attachments SET state='failed' WHERE attachment_id=? AND state='receiving'",
@@ -413,7 +468,20 @@ class AttachmentStore:
                               "JOIN tasks t ON t.id=g.task_id WHERE g.attachment_id=a.attachment_id AND t.status='completed')) "
                               "ORDER BY a.created_at DESC LIMIT 50",
                               (event.tenant,event.chat,event.actor,topic)).fetchall()
-        return [dict(r) for r in rows if not r["repository"] or r["repository"] in allowed]
+            result = []
+            for row in rows:
+                if row["repository"] and row["repository"] not in allowed:
+                    continue
+                item = dict(row)
+                if row["kind"] == "artifact":
+                    origin = db.execute("SELECT task_id FROM engineering_task_artifacts WHERE attachment_id=?",
+                                        (row["attachment_id"],)).fetchone()
+                    if origin is None or task_has_recalled_input(db,origin[0]):
+                        continue
+                if item["state"]=="ready" and item["expires_at"]<=int(time.time()):
+                    item["state"]="expired"
+                result.append(item)
+            return result
 
     def send(self, event, topic, allowed, identity, deliver):
         if not FILE_ID.fullmatch(identity):
@@ -431,6 +499,10 @@ class AttachmentStore:
             if row["kind"] == "artifact" and not db.execute("SELECT 1 FROM engineering_task_artifacts g JOIN tasks t ON t.id=g.task_id "
                     "WHERE g.attachment_id=? AND t.status='completed'",(identity,)).fetchone():
                 raise AttachmentError("artifact_task_not_completed")
+            if row["kind"]=="artifact":
+                origin = db.execute("SELECT task_id FROM engineering_task_artifacts WHERE attachment_id=?",(identity,)).fetchone()
+                if origin is None or task_has_recalled_input(db,origin[0]):
+                    raise AttachmentError("artifact_input_recalled")
             old = db.execute("SELECT * FROM engineering_attachment_sends WHERE event_key=?",
                              (event.event_key,)).fetchone()
             if old is not None:
@@ -442,6 +514,17 @@ class AttachmentStore:
         outcome = "unknown"
         try:
             with self.verified_file(row) as (_, stream):
+                # Check again immediately before handing bytes to the SDK.
+                # An already in-flight remote send cannot be recalled here.
+                with self.store._connect() as db:
+                    current = db.execute("SELECT state,expires_at FROM engineering_attachments WHERE attachment_id=?",
+                                         (identity,)).fetchone()
+                    if current is None or current["state"]!="ready" or current["expires_at"]<=int(time.time()):
+                        raise AttachmentError("attachment_expired_before_send")
+                    if row["kind"]=="artifact":
+                        origin = db.execute("SELECT task_id FROM engineering_task_artifacts WHERE attachment_id=?",(identity,)).fetchone()
+                        if origin is None or task_has_recalled_input(db,origin[0]):
+                            raise AttachmentError("artifact_input_recalled")
                 deliver(row["name"], stream)
             outcome = "sent"
         finally:
