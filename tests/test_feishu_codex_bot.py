@@ -402,6 +402,46 @@ class FeishuCodexBotTest(unittest.TestCase):
                 feishu_codex_bot.CodexRunner(cfg).run(job)
         popen.assert_not_called()
 
+    def test_recall_event_uses_exact_chat_tenant_and_cancels_queued_file_task(self):
+        import io
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        cfg=self.agent_config()
+        store=feishu_codex_bot.StateStore(cfg.state_db)
+        transport,runner=mock.Mock(),mock.Mock()
+        bot=feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        transport.open_resource.side_effect=lambda *_:contextlib.nullcontext(io.BytesIO(b"fixture log"))
+        attachment=self.event(message_id="om_recall_file")
+        attachment.header=types.SimpleNamespace(tenant_key="tenant")
+        attachment.event.message.message_type="file"
+        attachment.event.message.chat_type="p2p"
+        attachment.event.message.content=json.dumps({"file_key":"fixture","file_name":"robot.log"})
+        task=self.event(message_id="om_recall_task",text="分析日志异常")
+        task.header=attachment.header
+        task.event.message.chat_type="p2p"
+        task.event.message.root_id="om_recall_file"
+        with mock.patch.object(feishu_codex_bot.threading,"Thread",side_effect=lambda **kwargs:
+                types.SimpleNamespace(start=lambda:kwargs["target"](*kwargs["args"]))):
+            bot.on_message(attachment)
+            bot.on_message(task)
+        task_id=store.pending()[0]["id"]
+        recall=types.SimpleNamespace(header=types.SimpleNamespace(tenant_key="tenant"),
+                                     event=types.SimpleNamespace(chat_id="oc_other",message_id="om_recall_file"))
+        bot.on_recalled(recall)
+        self.assertEqual("queued",store.task_status(task_id))
+        recall.event.chat_id=cfg.target_chat_id
+        recall.header.tenant_key="different-tenant"
+        bot.on_recalled(recall)
+        self.assertEqual("queued",store.task_status(task_id))
+        recall.header.tenant_key="tenant"
+        bot.on_recalled(recall)
+        self.assertEqual("canceled",store.task_status(task_id))
+        runner.run.assert_not_called()
+        self.assertNotIn(task_id,bot.spool.ids())
+        with mock.patch.object(feishu_codex_bot.threading,"Thread",side_effect=lambda **kwargs:
+                types.SimpleNamespace(start=lambda:kwargs["target"](*kwargs["args"]))):
+            bot.on_message(attachment)
+        transport.open_resource.assert_called_once()
+
     def test_local_mcp_replies_are_not_broadcast_to_group(self):
         config, store, bot, job = self.queued_agent("private-reply-1")
         bot._send_safe(job.chat_id, "private task", job.message_id)
@@ -1074,7 +1114,11 @@ class FeishuCodexBotTest(unittest.TestCase):
             EventDispatcherHandler=builder_factory(),
             ws=types.SimpleNamespace(Client=mock.Mock()),
         )
-        transport.start(mock.Mock())
+        callback,recall = mock.Mock(),mock.Mock()
+        transport.start(callback,recall_callback=recall)
+        handler=transport.lark.EventDispatcherHandler.builder.return_value
+        handler.register_p2_im_message_receive_v1.assert_called_once_with(callback)
+        handler.register_p2_im_message_recalled_v1.assert_called_once_with(recall)
         self.assertEqual("error", transport.lark.ws.Client.call_args.kwargs["log_level"])
 
 
@@ -1379,6 +1423,7 @@ class FeishuCodexBotTest(unittest.TestCase):
 def builder_factory() -> object:
     handler = mock.Mock()
     handler.register_p2_im_message_receive_v1.return_value = handler
+    handler.register_p2_im_message_recalled_v1.return_value = handler
     handler.build.return_value = object()
     return types.SimpleNamespace(builder=mock.Mock(return_value=handler))
 
