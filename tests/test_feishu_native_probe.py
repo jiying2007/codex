@@ -156,7 +156,7 @@ class NativeProbeTests(unittest.TestCase):
                 # path. Only the occurrence after the sandbox separator is argv.
                 child=argv[argv.index("--")+1:]
                 stage=child[child.index("/probe/model-fixture.py")+1]
-                self.assertIn(stage,("first","second","interaction","goal"))
+                self.assertIn(stage,("first","second","interaction","goal","permission"))
                 calls.append((stage,kwargs["fixture_turn"],argv))
                 if stage=="first":
                     rollout.parent.mkdir(mode=0o700)
@@ -172,17 +172,24 @@ class NativeProbeTests(unittest.TestCase):
                                     answer_observed=True,decline_observed=True)
                 if stage=="goal":
                     evidence.update(requests=3,verified_requests=3,goal_tool_advertised=True,goal_completion_output=True)
+                if stage=="permission":
+                    evidence.update(requests=3,verified_requests=3,permission_tool_advertised=True,
+                                    scoped_grant_observed=True,file_command_observed=True)
+                    (root/"fixture-work/permission-output/reference.log").write_bytes(b"approved-reference")
                 (root/"fixture-work"/("turn-fixture-"+stage+".json")).write_text(json.dumps(evidence),encoding="utf-8")
                 return {"turn_started":True,"thread_released":True,
-                        "fixture_thread_id":"goal-thread" if stage=="goal" else ("new-thread" if stage=="interaction" else exact),
+                        "fixture_thread_id":"permission-thread" if stage=="permission" else ("goal-thread" if stage=="goal" else ("new-thread" if stage=="interaction" else exact)),
                         "fixture_turn_id":"turn-"+stage,
                         "fixture_interaction_resolved":stage=="interaction",
-                        "fixture_goal_completed":stage=="goal","fixture_goal_turn_count":2 if stage=="goal" else 0}
+                        "fixture_goal_completed":stage=="goal","fixture_goal_turn_count":2 if stage=="goal" else 0,
+                        "fixture_scoped_permission_resolved":stage=="permission"}
             with mock.patch.object(probe,"observe_rpc",side_effect=observe):
                 receipt=probe.exercise_synthetic_turns(Path("/usr/bin/bwrap"),Path("/trusted/codex"),root,5,{},False)
             self.assertTrue(receipt["native_thread_resumed"])
             self.assertTrue(receipt["native_paired_restore_resumed"])
-            self.assertEqual(8,receipt["synthetic_responses"])
+            self.assertEqual(11,receipt["synthetic_responses"])
+            self.assertTrue(receipt["native_scoped_file_permission"])
+            self.assertIn("features.request_permissions_tool=true",calls[4][2])
             self.assertTrue(receipt["native_goal_completed"])
             self.assertEqual(2,receipt["native_goal_turn_count"])
             self.assertIsNone(calls[3][1][0])
