@@ -290,7 +290,7 @@ class NativeSessionTests(unittest.TestCase):
             with self.assertRaisesRegex(NativeTurnError,"thread_release_while_running"):
                 value.release_thread()
 
-    def test_scoped_permission_only_existing_owner_files_inside_native_policy(self):
+    def test_scoped_permission_only_existing_read_files_and_empty_write_subdirectories(self):
         import pathlib
         import tempfile
         from dataclasses import replace
@@ -303,30 +303,33 @@ class NativeSessionTests(unittest.TestCase):
             target.write_text("fixture")
             target.chmod(0o600)
             binding=ThreadBinding(THREAD,"/work","fixture-model","fixture-provider","workspace-write")
-            def params(path="/work/result.log",access="write",network=None,**extra):
+            (host/"output").mkdir(mode=0o700)
+            def params(path="/work/output",access="write",network=None,**extra):
                 return {"threadId":THREAD,"cwd":"/work","permissions":{
                     "network":network,"fileSystem":{"entries":[{"path":{"type":"path","path":path},"access":access}]}},**extra}
             response=response_for(PERMISSIONS,params(),"approve",binding=binding,host_root=host)
             self.assertEqual({"permissions":{"fileSystem":{"entries":[
-                {"path":{"type":"path","path":"/work/result.log"},"access":"write"}]}},"scope":"turn"},response)
+                {"path":{"type":"path","path":"/work/output"},"access":"write"}]}},"scope":"turn"},response)
             readonly=replace(binding,mode="read-only")
-            self.assertEqual("turn",response_for(PERMISSIONS,params(access="read"),"approve",
+            self.assertEqual("turn",response_for(PERMISSIONS,params("/work/result.log",access="read"),"approve",
                                                 binding=readonly,host_root=host)["scope"])
             link=host/"link.log"
             link.symlink_to(target)
             (host/"directory").mkdir()
+            (host/"directory"/"existing").write_text("fixture")
             malformed=params()
             malformed["permissions"]["fileSystem"]["read"]=["/outside"]
             for request in (params("/outside/result.log"),params("/work/../result.log"),
                             params("/work"),params("/work/directory"),params("/work/link.log"),
-                            params("/work/missing.log"),params(network={"enabled":True}),
+                            params("/work/missing.log"),params("/work/result.log"),params("/work/output",access="read"),
+                            params(network={"enabled":True}),
                             params(environmentId="remote"),malformed):
                 with self.subTest(request=request),self.assertRaises(IntakeRejected):
                     response_for(PERMISSIONS,request,"approve",binding=binding,host_root=host)
             with self.assertRaises(IntakeRejected):
                 response_for(PERMISSIONS,params(),"approve",binding=readonly,host_root=host)
             with self.assertRaises(IntakeRejected):
-                response_for(PERMISSIONS,params(),"approve",binding=binding,host_root=host,protected=[target])
+                response_for(PERMISSIONS,params(),"approve",binding=binding,host_root=host,protected=[host/"output"])
             with self.assertRaises(IntakeRejected):
                 response_for(COMMAND,params(),"approve",binding=binding,host_root=host)
             self.assertEqual({"permissions":{},"scope":"turn"},response_for(PERMISSIONS,params(),"deny"))
