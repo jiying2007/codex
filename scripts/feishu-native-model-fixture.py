@@ -173,6 +173,16 @@ def main():
                             return
                         observation["goal_completion_output"]=True
                 if stage=="permission":
+                    # Diagnostic for this fixed, credential-free stage only:
+                    # distinguish exact native tool-output shape from rejection.
+                    if number in (2,3):
+                        call_id="reference-file-permission" if number==2 else "reference-file-command"
+                        matched=[item for item in items if isinstance(item,dict) and item.get("call_id")==call_id
+                                 and item.get("type")=="function_call_output"]
+                        if matched:
+                            print("synthetic_permission_output="+json.dumps(
+                                {"request":number,"output":str(matched[0].get("output",""))[:1400]}),
+                                file=sys.stderr,flush=True)
                     if number==1:
                         if not any(isinstance(tool,dict) and tool.get("name")=="request_permissions" for tool in request.get("tools",[])):
                             self.send_error(400)
