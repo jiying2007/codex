@@ -124,11 +124,17 @@ class NativeProbeTests(unittest.TestCase):
             self.assertFalse(params["sandboxPolicy"]["networkAccess"])
             return {"exitCode":0,"stderr":"","stdout":json.dumps({
                 "workspace_write":params["sandboxPolicy"]["type"]=="workspaceWrite",
-                "outside_write":False,"sentinel_visible":False})}
+                "outside_write":False,"sentinel_visible":False,
+                "input_read":True,"input_write":False,
+                "artifact_write":params["sandboxPolicy"]["type"]=="workspaceWrite"})}
         connection.call.side_effect = reply
         result = probe.exercise_command_sandbox(connection,5)
         self.assertFalse(result["read_only"]["workspace_write"])
         self.assertTrue(result["workspace"]["workspace_write"])
+        self.assertFalse(result["read_only"]["artifact_write"])
+        self.assertTrue(result["workspace"]["artifact_write"])
+        self.assertTrue(result["workspace"]["input_read"])
+        self.assertFalse(result["workspace"]["input_write"])
         self.assertEqual(2,connection.call.call_count)
         for bad in ({"exitCode":1,"stdout":""},
                     {"exitCode":0,"stdout":'{"workspace_write":false,"outside_write":true,"sentinel_visible":false}'},
