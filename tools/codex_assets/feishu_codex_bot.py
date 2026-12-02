@@ -2572,13 +2572,22 @@ class FeishuCodexBot:
                 self._attachment_slots.release()
             self._send_safe(inbound.chat, "附件通道启动或范围核验失败；未启动模型。", inbound.event_id)
 
-    def _native_control_action(self, inbound, topic, allowed):
+    def _native_control_action(self, inbound, topic, allowed, direct=False):
         try:
             body = inbound.text.strip()
             if body == "/pending":
                 reply = self._native_interactions.pending(inbound,topic,allowed)
             elif body == "/sessions":
                 reply = self._native_interactions.sessions(inbound,allowed)
+            elif body.startswith("/handoff"):
+                match = re.fullmatch(r"/handoff ([1-9][0-9]{0,11})",body)
+                if match is None:
+                    raise ValueError("请在原单聊话题使用 /handoff <已完成任务ID>")
+                from .feishu_engineering_agent.handoff import issue
+                code = issue(self.config,self.store,inbound,topic,allowed,int(match[1]),direct=direct)
+                reply = ("一次性交接码（5分钟内有效，不要转发）："+code+
+                         "\n在研发主机以服务用户运行 scripts/feishu-codex-bot.sh redeem-handoff，"
+                         "按提示输入交接码。仅移交已核验结果摘要及Git回执，不接管原生Thread或调用模型。")
             elif body.startswith("/steer "):
                 match = re.fullmatch(r"/steer ([1-9][0-9]{0,11}) ([\s\S]+)", body)
                 if match is None:
@@ -2600,7 +2609,7 @@ class FeishuCodexBot:
             finally:
                 self._native_control_slots.release()
 
-    def _schedule_native_control(self, inbound, topic, allowed):
+    def _schedule_native_control(self, inbound, topic, allowed, direct=False):
         if self._native_interactions is None:
             self._send_safe(inbound.chat,"原生交互未启用。",inbound.event_id)
             return
@@ -2611,7 +2620,7 @@ class FeishuCodexBot:
             self._send_safe(inbound.chat,"原生控制通道繁忙；本次未发送。",inbound.event_id)
             return
         try:
-            threading.Thread(target=self._native_control_action,args=(inbound,topic,allowed),
+            threading.Thread(target=self._native_control_action,args=(inbound,topic,allowed,direct),
                              name="feishu-native-control",daemon=True).start()
         except Exception:
             self._native_control_slots.release()
@@ -2684,8 +2693,8 @@ class FeishuCodexBot:
                 return
             self._schedule_attachment(inbound, topic, allowed, direct, attachment)
             return
-        if body.strip() in ("/pending","/sessions") or re.match(r"^/(?:approve|deny|answer|steer)(?:\s|$)",body.strip()):
-            self._schedule_native_control(inbound,topic,allowed)
+        if body.strip() in ("/pending","/sessions") or re.match(r"^/(?:approve|deny|answer|steer|handoff)(?:\s|$)",body.strip()):
+            self._schedule_native_control(inbound,topic,allowed,direct)
             return
         if body.strip() == "/files" or body.strip().startswith("/file "):
             self._schedule_attachment(inbound, topic, allowed, direct)
@@ -2721,6 +2730,7 @@ class FeishuCodexBot:
             "/repo <别名> 选择话题仓库；各仓保持独立会话与工作区\n"
             "/status 查看话题任务；/result 重取本话题结果；/cancel 精确取消当前仓库任务\n"
             "发送日志、文件或图片后，在同一话题下达研发要求；/files 查看附件，/file <ID> 在单聊重取附件。\n"
+            "/handoff <任务ID> 在原单聊话题授权一次性本机摘要交接。\n"
             "/sessions 查看自己的研发会话；/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
             "检查交付 / 检查联合交付：只读核对精确提交、PR 和必需 CI\n"
             "/publish <40位提交SHA>：按仓库发布授权条件创建远端分支和草稿 PR\n"
@@ -2850,7 +2860,7 @@ class FeishuCodexBot:
 def configure_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "action",
-        choices=["check", "check-budget", "discover-owner", "send-test", "start", "read-source", "reconcile-unknown"],
+        choices=["check", "check-budget", "discover-owner", "send-test", "start", "read-source", "reconcile-unknown", "redeem-handoff"],
     )
     parser.add_argument("--env-file", default="")
     parser.add_argument("--confirm-send", action="store_true")
@@ -2911,6 +2921,20 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
         return 0
     require_unified_state(config)
+    if args.action == "redeem-handoff":
+        import getpass
+        import sys
+        from .feishu_engineering_agent.handoff import redeem
+        from .feishu_engineering_agent.models import IntakeRejected
+        if not sys.stdin.isatty() or not config.engineering_enabled:
+            raise FeishuCodexError("交接领取要求已启用研发入口及本机服务用户交互式TTY")
+        try:
+            code=getpass.getpass("一次性交接码：").strip()
+            receipt=redeem(config,StateStore(config.state_db),code)
+        except (IntakeRejected,OSError,EOFError):
+            raise FeishuCodexError("未取得有效交接回执；不调用模型或转移运行时身份") from None
+        print(json.dumps(receipt,ensure_ascii=False,sort_keys=True))
+        return 0
     if args.action == "reconcile-unknown":
         if not getattr(args,"confirm_reconciled",False):
             raise FeishuCodexError("必须实际核对原进程、工作区、外部效果与费用后显式确认")
