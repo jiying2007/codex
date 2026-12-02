@@ -1116,12 +1116,14 @@ class StateStore:
         return {"task_id":task_id,"status":"abandoned","evidence_sha256":evidence_sha256,
                 "model_replayed":False,"completion_claimed":False}
 
-    def request_agent_cancel(self, task_id: int, sender: str) -> str:
+    def request_agent_cancel(self, task_id: int, sender: str, *, local_only: bool=False) -> str:
         """Exact durable cancellation, including a running task before Popen."""
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT status FROM tasks WHERE id=? AND sender_open_id=?",
-                                     (task_id,sender)).fetchone()
+            sql="SELECT status FROM tasks WHERE id=? AND sender_open_id=?"
+            if local_only:
+                sql+=" AND message_id LIKE 'agent:%'"
+            row=connection.execute(sql,(task_id,sender)).fetchone()
             if row is None:
                 return "missing"
             status = row["status"]
@@ -1166,14 +1168,12 @@ class StateStore:
                 enqueue(notification_config,connection,task_id,text,artifact_note)
         return text
 
-    def cancel_agent_queued(self, task_id: int, sender: str) -> bool:
-        with self._connect() as connection:
-            cursor = connection.execute(
-                "UPDATE tasks SET status='canceled',error_kind='AgentCancel',updated_at=? "
-                "WHERE id=? AND sender_open_id=? AND status='queued' AND message_id LIKE 'agent:%'",
-                (int(time.time()), task_id, sender),
-            )
-            return cursor.rowcount == 1
+    def running_cancel_requests(self):
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT t.id,t.sender_open_id FROM tasks t JOIN task_cancel_requests c ON c.task_id=t.id "
+                "WHERE t.status='running' ORDER BY t.id LIMIT 64")]
+
 
 class RateLimiter:
     def __init__(self, count: int, window_sec: int) -> None:
@@ -2402,10 +2402,20 @@ class FeishuCodexBot:
             if not self._schedule(job):
                 break
 
+    def _apply_pending_cancellations(self):
+        # Both the local MCP and Feishu use the same durable stop intent.
+        # Never match an unrelated process or clear the request on transport failure.
+        for row in self.store.running_cancel_requests():
+            self.runner.cancel_task(row['id'],row['sender_open_id'])
+
     def _poll_pending(self) -> None:
         next_cleanup = time.monotonic()
         while True:
             time.sleep(1)
+            try:
+                self._apply_pending_cancellations()
+            except (OSError,sqlite3.Error,FeishuCodexError):
+                print('[WARN] pending_cancel_poll_unavailable',flush=True)
             self.refill_pending()
             if time.monotonic() >= next_cleanup:
                 next_cleanup = time.monotonic() + 600
