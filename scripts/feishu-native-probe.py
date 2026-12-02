@@ -342,6 +342,7 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
         observed = observe_rpc(prefix+[stage]+native_server_args(config,account,
             goal_token_budget=2000 if stage=="goal" else 0),
             timeout,env,diagnostic,exercise_thread=True,provider="feishu_agent_gateway",
+            exercise_mode="workspace-write" if stage=="goal" else "read-only",
             fixture_turn=(resume_id,input_text,output_text))
         if (not observed.get("turn_started") or not observed.get("thread_released")
                 or (resume_id is not None and observed["fixture_thread_id"]!=resume_id)
