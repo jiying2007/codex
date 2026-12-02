@@ -183,7 +183,7 @@ def exercise_command_sandbox(connection, timeout, diagnostic=False):
     return observations
 
 
-def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exercise_mode="read-only", provider="openai", exercise_sandbox=False, fixture_turn=None):
+def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exercise_mode="read-only", provider="openai", exercise_sandbox=False, fixture_turn=None, fixture_host_root=None):
     # Keep stderr private by default. Diagnostic output is opt-in and intended
     # for the credential-free reference runner; never publish live Bot logs.
     with tempfile.TemporaryFile(mode="w+b") as errors:
@@ -192,7 +192,7 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                                 start_new_session=True)
         try:
             try:
-                connection = NativeRpc(proc,allow_server_requests=bool(fixture_turn and fixture_turn[1]=="FEISHU_REFERENCE_INTERACTION_INPUT"))
+                connection = NativeRpc(proc,allow_server_requests=bool(fixture_turn and fixture_turn[1] in ("FEISHU_REFERENCE_INTERACTION_INPUT","FEISHU_REFERENCE_PERMISSION_INPUT")))
                 try:
                     if exercise_thread:
                         session = NativeSession(connection)
@@ -204,19 +204,23 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                         fixture_receipt = None
                         if fixture_turn is not None:
                             interactive = fixture_turn[1]=="FEISHU_REFERENCE_INTERACTION_INPUT"
+                            permission_mode=fixture_turn[1]=="FEISHU_REFERENCE_PERMISSION_INPUT"
                             requests = []
                             resolved = []
                             def on_request(token,params):
-                                if not interactive:
+                                if not interactive and not permission_mode:
                                     return False
-                                from tools.codex_assets.feishu_engineering_agent.native_interactions import response_for, QUESTION, COMMAND
-                                if not requests and token.method==QUESTION:
+                                from tools.codex_assets.feishu_engineering_agent.native_interactions import response_for, QUESTION, COMMAND, PERMISSIONS
+                                if permission_mode and not requests and token.method==PERMISSIONS:
+                                    action,body="approve",""
+                                elif interactive and not requests and token.method==QUESTION:
                                     action,body="answer",'{"route":"Option A"}'
-                                elif len(requests)==1 and token.method==COMMAND:
+                                elif interactive and len(requests)==1 and token.method==COMMAND:
                                     action,body="deny",""
                                 else:
                                     return False
-                                response=response_for(token.method,params,action,body)
+                                response=response_for(token.method,params,action,body,binding=binding,
+                                                      host_root=fixture_host_root)
                                 requests.append(token.request_id)
                                 session.respond(token,response,authorize=lambda candidate,payload:
                                     candidate==token and payload==response,timeout=min(timeout,10))
@@ -234,6 +238,8 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                                     or not goals or goals[-1]["status"]!="complete"
                                     or not 0<goals[-1]["tokensUsed"]<=2000):
                                 raise ProbeError("synthetic_goal_lifecycle_mismatch")
+                            if permission_mode and (len(requests)!=1 or requests!=resolved):
+                                raise ProbeError("synthetic_permission_resolution_mismatch")
                             if interactive and (len(requests)!=2 or requests!=resolved):
                                 raise ProbeError("synthetic_interaction_resolution_mismatch")
                             if (fixture_receipt.thread_id!=binding.thread_id or fixture_receipt.status!="completed"
@@ -251,6 +257,8 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                             result["turn_started"] = True
                             if interactive:
                                 result["fixture_interaction_resolved"] = True
+                            if permission_mode:
+                                result["fixture_scoped_permission_resolved"]=True
                             if goal_mode:
                                 result["fixture_goal_completed"]=True
                                 result["fixture_goal_turn_count"]=len(starts)
@@ -378,19 +386,25 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
         ("second","018f0000-0000-4000-8000-000000000022","FEISHU_REFERENCE_SECOND_INPUT","FEISHU_REFERENCE_SECOND_OUTPUT"),
         ("interaction","018f0000-0000-4000-8000-000000000023","FEISHU_REFERENCE_INTERACTION_INPUT","FEISHU_REFERENCE_INTERACTION_OUTPUT"),
         ("goal","018f0000-0000-4000-8000-000000000024","FEISHU_REFERENCE_GOAL_INPUT","FEISHU_REFERENCE_GOAL_OUTPUT"),
+        ("permission","018f0000-0000-4000-8000-000000000025","FEISHU_REFERENCE_PERMISSION_INPUT","FEISHU_REFERENCE_PERMISSION_OUTPUT"),
     ):
         resume_id=thread_id if stage=="second" else None
+        if stage=="permission":
+            (work/"permission-reference.log").write_bytes(b"before")
+            (work/"permission-reference.log").chmod(0o600)
         observed = observe_rpc(prefix+[stage]+native_server_args(config,account,
-            goal_token_budget=2000 if stage=="goal" else 0),
+            goal_token_budget=2000 if stage=="goal" else 0,scoped_permissions=stage=="permission"),
             timeout,env,diagnostic,exercise_thread=True,provider="feishu_agent_gateway",
-            exercise_mode="workspace-write" if stage=="goal" else "read-only",
-            fixture_turn=(resume_id,input_text,output_text))
+            exercise_mode="workspace-write" if stage in ("goal","permission") else "read-only",
+            fixture_turn=(resume_id,input_text,output_text),fixture_host_root=work)
         if (not observed.get("turn_started") or not observed.get("thread_released")
                 or (resume_id is not None and observed["fixture_thread_id"]!=resume_id)
                 or (stage=="interaction" and (observed["fixture_thread_id"]==thread_id or
                     not observed.get("fixture_interaction_resolved")))
                 or (stage=="goal" and (observed["fixture_thread_id"]==thread_id
                     or not observed.get("fixture_goal_completed") or observed.get("fixture_goal_turn_count")!=2))
+                or (stage=="permission" and (observed["fixture_thread_id"]==thread_id
+                    or not observed.get("fixture_scoped_permission_resolved")))
                 or (prior_turn is not None and observed["fixture_turn_id"]==prior_turn)):
             raise ProbeError("synthetic_native_resume_mismatch")
         thread_id,prior_turn = observed["fixture_thread_id"],observed["fixture_turn_id"]
@@ -407,6 +421,11 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
                             answer_observed=True,decline_observed=True)
         if stage=="goal":
             expected.update(requests=3,verified_requests=3,goal_tool_advertised=True,goal_completion_output=True)
+        if stage=="permission":
+            expected.update(requests=3,verified_requests=3,permission_tool_advertised=True,
+                            scoped_grant_observed=True,file_command_observed=True)
+            if (work/"permission-reference.log").read_bytes()!=b"approved-reference":
+                raise ProbeError("synthetic_permission_host_bytes_mismatch")
         if receipt!=expected:
             raise ProbeError("synthetic_gateway_receipt_mismatch")
         if stage=="first":
@@ -417,7 +436,8 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
             "native_history_observed":True,"native_paired_restore_resumed":True,"accounting_header_verified":True,
             "native_question_answered":True,"native_command_declined":True,
             "native_declined_command_not_executed":True,"native_goal_completed":True,
-            "native_goal_turn_count":2,"synthetic_responses":8,"real_model_calls":0}
+            "native_goal_turn_count":2,"native_scoped_file_permission":True,
+            "synthetic_responses":11,"real_model_calls":0}
 
 
 def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_sandbox=False, exercise_turn_fixture=False, bwrap_bin="bwrap"):
