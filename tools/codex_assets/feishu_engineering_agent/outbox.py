@@ -112,7 +112,11 @@ class ResultOutbox:
         # Only the sole Bot, before starting its dispatcher. A crashed send
         # can retry the original UUID, not create a new send intent.
         with self.store._connect() as db:
-            db.execute("UPDATE engineering_result_outbox SET status='pending' WHERE status='sending'")
+            if not self.config.engineering_enabled:
+                db.execute("UPDATE engineering_result_outbox SET status='revoked',body='' "
+                           "WHERE status IN ('pending','sending')")
+            else:
+                db.execute("UPDATE engineering_result_outbox SET status='pending' WHERE status='sending'")
 
     def _claim(self,now):
         with self.store._connect() as db:
@@ -187,5 +191,9 @@ class ResultOutbox:
     def cleanup(self):
         # Retain minimal receipts for the same period as existing results.
         with self.store._connect() as db:
+            now=int(time.time())
+            db.execute("UPDATE engineering_result_outbox SET status='unknown',body='' "
+                       "WHERE status='pending' AND (expires_at<=? OR created_at>? OR attempts>=?)",
+                       (now,now,MAX_ATTEMPTS))
             db.execute("DELETE FROM engineering_result_outbox WHERE created_at<? AND status IN ('sent','unknown','revoked')",
-                       (int(time.time())-7*24*60*60,))
+                       (now-7*24*60*60,))
