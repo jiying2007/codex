@@ -1643,6 +1643,8 @@ class CodexRunner:
         self.config = config
         self.worktrees = WorktreeManager(config)
         self._running: Dict[int, Tuple[str, subprocess.Popen]] = {}
+        self._native_sessions = {}
+        self.interactions = None
         self._canceled: Set[int] = set()
         self._lock = threading.Lock()
 
@@ -1801,101 +1803,143 @@ class CodexRunner:
             source_context,
             edit_strategy=repository.edit_strategy,
         )
+        # A single native transport for both remote and trusted local MCP.
+        # Each paid task owns its process and accounting session; no exec fallback.
         codex_arguments = [
-            "exec",
             *overrides,
-            "-c", 'approval_policy="never"',
+            "-c", 'approval_policy="on-request"',
             "-c", 'sandbox_workspace_write.network_access=false',
             "-c", 'shell_environment_policy.inherit="none"',
             "-c", 'shell_environment_policy.include_only=["PATH","HOME","LANG","LC_ALL","LC_CTYPE","TERM","TMPDIR"]',
-            "--json" if persistent_session else "--ephemeral",
-            "--sandbox",
-            "workspace-write" if job.mode == "edit" else "read-only",
-            "-C",
-            str(working_directory),
+            "app-server", "--listen", "stdio://",
         ]
-        if resume_target is not None:
-            codex_arguments.extend(["resume", resume_target.thread_id])
-        codex_arguments.append(prompt)
-        command = self._isolated_command(working_directory,codex_arguments,
-            dedicated=dedicated,writable_workdir=(not dedicated or job.mode=="edit"), **attachment_options)
+        command = self._isolated_command(working_directory, codex_arguments,
+            dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
         environment = self._execution_environment(job)
         if state.cancel_requested(job.task_id):
             raise TaskCanceled("任务在模型启动前已取消")
-        if dedicated:
-            before = self._observe_budget(job.task_id, "before")
-            # All local preflight above has succeeded. Only a durably stored
-            # fresh accounting identity may now be attached to model requests.
-            provider_end = 1 + len(overrides)
-            codex_arguments[provider_end:provider_end] = provider_session_overrides(before["session_id"])
-            command = self._isolated_command(working_directory, codex_arguments,
-                dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
+        before = self._observe_budget(job.task_id, "before")
+        codex_arguments[0:0] = provider_session_overrides(before["session_id"])
+        command = self._isolated_command(working_directory, codex_arguments,
+            dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
         if state.cancel_requested(job.task_id):
             raise TaskCanceled("任务在模型启动前已取消")
+        from .feishu_engineering_agent.native_rpc import NativeRpc
+        from .feishu_engineering_agent.native_session import NativeSession, NativeTurnError
         try:
             process = subprocess.Popen(
-                command,
-                cwd=str(working_directory),
-                env=environment,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                command, cwd=str(working_directory), env=environment,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                bufsize=0, start_new_session=True,
             )
         except OSError as exc:
-            raise FeishuCodexError(f"无法启动 Codex CLI: {type(exc).__name__}") from exc
+            raise FeishuCodexError(f"无法启动 Codex App Server: {type(exc).__name__}") from exc
         with self._lock:
             self._running[job.task_id] = (job.sender_open_id, process)
-        deadline = time.monotonic() + self.config.codex_timeout_sec
+        rpc = None
+        session = None
+        attached = False
+        intent_written = False
+        receipt = None
+        closed_cleanly = False
+        observed = False
         try:
             try:
+                rpc = NativeRpc(process, allow_server_requests=True)
+                session = NativeSession(rpc)
+                session.initialize(timeout=15)
+                binding = session.open_thread(
+                    cwd=str(working_directory), model=self.config.agent_model,
+                    provider="feishu_agent_gateway",
+                    mode="workspace-write" if job.mode == "edit" else "read-only",
+                    resume_id=resume_target.thread_id if resume_target else None,
+                )
+                with self._lock:
+                    self._native_sessions[job.task_id] = session
+                if persistent_session:
+                    if self.interactions is None:
+                        raise NativeTurnError("remote_interaction_controller_missing")
+                    self.interactions.attach(job.task_id, session)
+                    attached = True
                 if state.cancel_requested(job.task_id):
-                    self.cancel_task(job.task_id, job.sender_open_id)
-            except (OSError, sqlite3.Error, FeishuCodexError) as exc:
-                process.terminate()
+                    raise TaskCanceled("任务在原生回合启动前已取消")
+                def authorize(candidate):
+                    if candidate != binding or state.cancel_requested(job.task_id):
+                        return False
+                    self.config.validate_agent_runtime()
+                    # Durable single-use turn intent and the existing budget
+                    # session must precede any model turn/start.
+                    with state._connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        row = db.execute("SELECT receipt_json FROM engineering_budget_receipts WHERE task_id=? AND phase='before'",
+                                         (job.task_id,)).fetchone()
+                        if row is None or json.loads(row[0])["session_id"] != before["session_id"]:
+                            return False
+                        db.execute("""CREATE TABLE IF NOT EXISTS engineering_native_turns (
+                            task_id INTEGER PRIMARY KEY REFERENCES tasks(id), generation TEXT NOT NULL,
+                            thread_id TEXT NOT NULL, turn_id TEXT NOT NULL DEFAULT '', accounting_id TEXT NOT NULL,
+                            status TEXT NOT NULL CHECK(status IN ('intent','completed','interrupted','failed','unknown')))""")
+                        db.execute("INSERT INTO engineering_native_turns(task_id,generation,thread_id,accounting_id,status) VALUES (?,?,?,?,'intent')",
+                                   (job.task_id,rpc.generation,binding.thread_id,before["session_id"]))
+                    nonlocal intent_written
+                    intent_written = True
+                    return True
+                receipt = session.run_turn(
+                    prompt, authorize=authorize,
+                    on_request=(lambda token, params: self.interactions.register(job.task_id,token,params))
+                               if attached else (lambda *_: False),
+                    on_resolved=(lambda request_id: self.interactions.resolved(job.task_id,rpc.generation,request_id))
+                                if attached else None,
+                    timeout=self.config.codex_timeout_sec,
+                )
+                session.release_thread()
+                rpc.close()
+                rpc = None
+                process.stdin.close()
+                process.wait(timeout=10)
+                closed_cleanly = process.returncode == 0
+            finally:
                 try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-                raise CodexOutcomeUnknown("模型启动后的取消状态不可核验；禁止自动重放") from exc
-            while True:
-                try:
-                    stdout, _stderr = process.communicate(timeout=min(0.5, max(0.1, deadline - time.monotonic())))
-                    break
-                except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait(timeout=5)
-                        raise CodexOutcomeUnknown("Codex 执行超时；模型计费和外部效果未知，禁止自动重试")
-            if dedicated:
-                self._observe_budget(job.task_id, "after")
+                    if attached:
+                        self.interactions.detach(job.task_id)
+                finally:
+                    try:
+                        if rpc is not None:
+                            rpc.close()
+                    finally:
+                        # No re-run after an ambiguous disconnect. Reap only
+                        # this isolated process; bwrap --die-with-parent
+                        # contains native children.
+                        if process.poll() is None:
+                            process.terminate()
+                            try:
+                                process.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait(timeout=5)
+                        for pipe in (process.stdin, process.stdout):
+                            if pipe is not None and not pipe.closed:
+                                pipe.close()
+                        self._observe_budget(job.task_id, "after")
+                        observed = True
+            if (not intent_written or receipt is None or not closed_cleanly
+                    or receipt.thread_id != binding.thread_id):
+                raise CodexOutcomeUnknown("原生回合或正常退出回执未核实，禁止自动重放")
+            with state._connect() as db:
+                if db.execute("UPDATE engineering_native_turns SET turn_id=?,status=? "
+                              "WHERE task_id=? AND generation=? AND thread_id=? AND status='intent'",
+                              (receipt.turn_id,receipt.status,job.task_id,session.connection.generation,
+                               receipt.thread_id)).rowcount != 1:
+                    raise CodexOutcomeUnknown("原生终态持久化冲突，禁止自动重放")
             with self._lock:
                 canceled = job.task_id in self._canceled
-                self._canceled.discard(job.task_id)
-            if canceled or state.cancel_requested(job.task_id):
-                raise TaskCanceled("任务已取消；须核对可能已发生的费用与本地改动")
-            if process.returncode != 0:
-                raise CodexOutcomeUnknown("Codex 执行失败，模型费用和实际效果待核对；禁止自动重试")
-            thread_id = ""
-            thread_cwd = None
-            if persistent_session:
-                from .feishu_engineering_agent.sessions import parse_exec_turn
-                from .feishu_engineering_agent.models import IntakeRejected
-                try:
-                    thread_id, rendered = parse_exec_turn(stdout)
-                except IntakeRejected as exc:
-                    raise CodexOutcomeUnknown(
-                        "Codex 原生会话或终态回执不完整；禁止自动重试"
-                    ) from exc
-                if resume_target is not None and thread_id != resume_target.thread_id:
-                    raise CodexOutcomeUnknown("Codex resumed a different thread; do not retry")
-                thread_cwd = working_directory
-            else:
-                rendered = stdout.strip()
+            if canceled or state.cancel_requested(job.task_id) or receipt.status == "interrupted":
+                raise TaskCanceled("任务已停止；须核对可能已发生的费用与本地改动")
+            if receipt.status != "completed":
+                raise CodexOutcomeUnknown("原生回合失败；不自动重放")
+            thread_id = receipt.thread_id if persistent_session else ""
+            thread_cwd = working_directory if persistent_session else None
+            rendered = receipt.text
             rendered = rendered or "Codex 未返回可显示的结果。"
             if job.mode != "edit":
                 return ExecutionResult(
@@ -1925,31 +1969,46 @@ class CodexRunner:
                 working_directory,
                 thread_id=thread_id, thread_cwd=thread_cwd,
             )
+        except (TaskCanceled, CodexOutcomeUnknown):
+            raise
+        except Exception:
+            # Once the native process was launched, a terminal receipt,
+            # cleanup or accounting fault must not appear retryable.
+            raise CodexOutcomeUnknown("原生执行或费用回执未知；禁止自动重放") from None
         finally:
+            if intent_written:
+                with state._connect() as db:
+                    db.execute("UPDATE engineering_native_turns SET status='unknown' WHERE task_id=? AND status='intent'",
+                               (job.task_id,))
             with self._lock:
                 self._running.pop(job.task_id, None)
+                self._native_sessions.pop(job.task_id, None)
                 self._canceled.discard(job.task_id)
 
-    def _cancel_task_locked(self, task_id: int, sender: str) -> bool:
-        entry = self._running.get(task_id)
-        if entry is None or entry[0] != sender:
-            return False
-        process = entry[1]
-        if task_id in self._canceled:
-            return True  # request already sent, not a completed cancellation
-        if process.poll() is not None:
-            return False
+    def cancel_task(self, task_id: int, sender: str) -> bool:
+        """Interrupt the exact turn; process termination is only the stop fallback."""
+        with self._lock:
+            entry = self._running.get(task_id)
+            if entry is None or entry[0] != sender:
+                return False
+            process = entry[1]
+            if task_id in self._canceled:
+                return True
+            if process.poll() is not None:
+                return False
+            self._canceled.add(task_id)
+            session = self._native_sessions.get(task_id)
+        if session is not None:
+            try:
+                session.interrupt(authorize=lambda *_: True, timeout=5)
+                return True
+            except Exception:
+                pass
         try:
             process.terminate()
+            return True
         except ProcessLookupError:
             return False
-        self._canceled.add(task_id)
-        return True
-
-    def cancel_task(self, task_id: int, sender: str) -> bool:
-        """Request termination of one exact active subprocess, not a UID-wide stop."""
-        with self._lock:
-            return self._cancel_task_locked(task_id, sender)
 
 class FeishuTransport:
     def __init__(self, config: Union[BotConfig, ApplicationCredentials]) -> None:
@@ -2134,6 +2193,8 @@ class FeishuCodexBot:
         self._control_slots = threading.BoundedSemaphore(config.worker_count)
         self._link_service = None
         self._engineering_executor = None
+        self._native_interactions = None
+        self._native_control_slots = threading.BoundedSemaphore(2)
         self._attachments = None
         self._attachment_slots = threading.BoundedSemaphore(1)
         if config.engineering_enabled:
@@ -2143,6 +2204,9 @@ class FeishuCodexBot:
             self._attachments = AttachmentStore(store)
             from .feishu_engineering_agent.executor import EngineeringExecutor
             self._engineering_executor = EngineeringExecutor(config,store,self.spool,transport,runner)
+            from .feishu_engineering_agent.native_interactions import NativeInteractions
+            self._native_interactions = NativeInteractions(config,store,self._engineering_executor,self._send_chunks)
+            self.runner.interactions = self._native_interactions
 
     @staticmethod
     def _encode_job(job: BotJob) -> Dict[str, Any]:
@@ -2459,6 +2523,46 @@ class FeishuCodexBot:
                 self._attachment_slots.release()
             self._send_safe(inbound.chat, "附件通道启动或范围核验失败；未启动模型。", inbound.event_id)
 
+    def _native_control_action(self, inbound, topic, allowed):
+        try:
+            body = inbound.text.strip()
+            if body == "/pending":
+                reply = self._native_interactions.pending(inbound,topic,allowed)
+            elif body.startswith("/steer "):
+                match = re.fullmatch(r"/steer ([1-9][0-9]{0,11}) ([\s\S]+)", body)
+                if match is None:
+                    raise ValueError("请使用 /steer <任务ID> <补充要求>")
+                reply = self._native_interactions.steer(inbound,topic,allowed,int(match[1]),match[2])
+            else:
+                match = re.fullmatch(r"/(approve|deny|answer) ([a-f0-9]{32})(?: ([\s\S]+))?", body)
+                if match is None or (match[1] == "answer") != bool(match[3]):
+                    raise ValueError("请使用 /answer <确认ID> <JSON> 或 /deny <确认ID>")
+                reply = self._native_interactions.respond(inbound,topic,allowed,match[2],match[1],match[3] or "")
+        except Exception as exc:
+            from .feishu_engineering_agent.models import IntakeRejected
+            reply = str(exc) if isinstance(exc, (IntakeRejected, ValueError)) else "原生控制未取得可信回执，不自动重发。"
+        finally:
+            try:
+                self._send_chunks(inbound.chat,reply,inbound.event_id)
+            except Exception:
+                print("[WARN] native_control_reply_unknown",flush=True)
+            finally:
+                self._native_control_slots.release()
+
+    def _schedule_native_control(self, inbound, topic, allowed):
+        if self._native_interactions is None:
+            self._send_safe(inbound.chat,"原生交互未启用。",inbound.event_id)
+            return
+        if not self._native_control_slots.acquire(blocking=False):
+            self._send_safe(inbound.chat,"原生控制通道繁忙；本次未发送。",inbound.event_id)
+            return
+        try:
+            threading.Thread(target=self._native_control_action,args=(inbound,topic,allowed),
+                             name="feishu-native-control",daemon=True).start()
+        except Exception:
+            self._native_control_slots.release()
+            self._send_safe(inbound.chat,"原生控制启动失败；本次未发送。",inbound.event_id)
+
     def on_message(self, data: Any) -> None:
         """One authenticated Feishu ingress; no global command fallback."""
         from .feishu_engineering_agent.models import InboundEvent, IntakeRejected
@@ -2497,6 +2601,9 @@ class FeishuCodexBot:
                 return
             self._schedule_attachment(inbound, topic, allowed, direct, attachment)
             return
+        if body.strip() == "/pending" or re.match(r"^/(?:approve|deny|answer|steer)(?:\s|$)",body.strip()):
+            self._schedule_native_control(inbound,topic,allowed)
+            return
         if body.strip() == "/files" or body.strip().startswith("/file "):
             self._schedule_attachment(inbound, topic, allowed, direct)
             return
@@ -2531,6 +2638,7 @@ class FeishuCodexBot:
             "/repo <别名> 选择话题仓库；各仓保持独立会话与工作区\n"
             "/status 查看话题任务；/result 重取本话题结果；/cancel 精确取消当前仓库任务\n"
             "发送日志、文件或图片后，在同一话题下达研发要求；/files 查看附件，/file <ID> 在单聊重取附件。\n"
+            "/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
             "检查交付 / 检查联合交付：只读核对精确提交、PR 和必需 CI\n"
             "/publish <40位提交SHA>：按仓库发布授权条件创建远端分支和草稿 PR\n"
             "交付反馈：生成可复制文本，不自动回写或关闭原工单\n"
@@ -2635,6 +2743,8 @@ class FeishuCodexBot:
 
     def start(self) -> None:
         self.recover_pending()
+        if self._native_interactions is not None:
+            self._native_interactions.recover()
         if self._attachments is not None:
             self._attachments.cleanup(startup=True)
         for index in range(self.config.worker_count):
