@@ -6,23 +6,25 @@
 
 | 阶段 | 实施目标 | 当前状态 |
 |---|---|---|
-| G0 | 版本化 schema、隔离握手和空 thread/list；真实主机审批/连接/沙箱/计费资格 | 探针和离线 fixture 已提交；真实主机 NOT_RUN，CI 待核验 |
-| G1 | 原生执行、审批、输入、steer、interrupt、单写权 | NOT_RUN |
-| G2 | 飞书双向文件与资料 | NOT_RUN |
-| G3 | Goal、费用、长任务、通知和恢复 | NOT_RUN；复用既有合格基础 |
-| G4 | 真实多仓交付与 Review/CI | NOT_RUN；复用既有 Git/CI 安全机制 |
+| G0 | 版本化 schema、隔离握手和空 thread/list；真实主机审批/连接/沙箱/计费资格 | 官方参考 CLI 0.169.0 无模型隔离创建/释放、生产 provider 参数通过；目标主机 NOT_RUN |
+| G1 | 原生执行、审批、输入、steer、interrupt、单写权 | #98/#99/#101 主线；问答/拒绝/干预/中断通过合成子进程回归；原生提权批准、真实付费回合、CLI/TUI 多端控制资格 NOT_RUN |
+| G2 | 飞书双向文件与资料 | #100/#102 主线；入站、只读绑定、产物登记/授权重取离线通过；真实 Feishu、模型文件读写与撤回 NOT_RUN |
+| G3 | Goal、费用、长任务、通知和恢复 | #103 主线；附件配对恢复离线通过；独立真实网关、Goal、原生历史备份与现场恢复 NOT_RUN |
+| G4 | 真实多仓交付与 Review/CI | 复用已有 Git/CI 安全基础；真实跨仓联调、同 PR Review 修复与产品 QA NOT_RUN |
 | G5 | CLI/TUI 交接、多主机、真实设备 | NOT_RUN |
-| G6 | 移除被替代 exec、真实迁移/部署与生产验收 | NOT_RUN |
+| G6 | 移除被替代 exec、真实迁移/部署与生产验收 | #101 已切原生源码执行链；本批候选删除退役 parser；生产迁移/验收 NOT_RUN |
+
+主线 085038fff9e04b3f28161ac6a6e7166d844b6c39 已合并 #103。#101/#102/#103 的全量回归分别为各 Python 环境 867/869/872 项、零失败/错误/跳过；真实原生协议及安装回滚工作流通过。当前下一候选只收口运行保障：实际 started 回执、确认超时、流式队列、原生历史请求失效、单模型计费并发及会话查询。候选不能继承上述 CI 结果，仍须验证精确 head。
 
 ### G0 无模型现场探针
 
 在目标 Ubuntu 主机使用可信、明确的原生 ELF Codex 二进制（不是 npm 的 JavaScript 包装器；不要为探针改动现有安装）。
 
 ~~~bash
-python3 -B scripts/feishu-native-probe.py --codex-bin /实际/原生/codex --timeout 30
+python3 -B scripts/feishu-native-probe.py --codex-bin /实际/原生/codex --timeout 45 --exercise-thread
 ~~~
 
-只在临时 HOME/CODEX_HOME、无凭据且网络隔离的 Bubblewrap 内调用 --version、生成 schema、启动 stdio 握手并查询空 thread/list。没有 bwrap 或不支持隔离则失败关闭；不改服务、不读取真实会话、不调用 turn/start、不消耗共享额度。只输出版本、方法存在/缺失、schema SHA256 和布尔握手结果；输出不含私有路径、原始响应、secret。PASS 仅表示该探针通过，production_qualified 永远为 false。审批路由、交接、真实网关、服务安全、业务结果仍需现场独立验证。
+只在临时 HOME/CODEX_HOME、无凭据且网络隔离的 Bubblewrap 内调用 --version、生成 schema、启动 stdio 握手并查询空 thread/list；--exercise-thread 另外核验隔离 Thread 创建、有效策略和释放。没有 bwrap 或不支持隔离则失败关闭；不改服务、不读取真实会话、不调用 turn/start、不消耗共享额度。只输出版本、方法存在/缺失、schema SHA256 和布尔握手结果；输出不含私有路径、原始响应、secret。PASS 仅表示该探针通过，production_qualified 永远为 false。审批路由、交接、真实网关、服务安全、业务结果仍需现场独立验证。
 
 源代码及 CI 与真实主机证据分开。不能以 fixture 或单纯 schema 检测作为 G0 完成。旧部署不在本批自动停服或切换；不新增第二生产入口。
 
