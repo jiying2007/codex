@@ -24,6 +24,7 @@ REQUEST_METHODS = frozenset((
 ))
 MAX_TEXT = 48000
 MAX_RESULT_TEXT = 12000
+INTERACTION_TIMEOUT_SEC = 300
 
 
 def native_server_args(config, accounting_id=None):
@@ -89,6 +90,7 @@ class NativeSession:
         self._active_turn = ""
         self._finished = False
         self._requests = {}
+        self._request_deadlines = {}
         self._terminal_verified = False
 
     def _call(self, method, params, timeout):
@@ -202,18 +204,23 @@ class NativeSession:
             if (self._requests.get(key) != token
                     or token.thread_id != thread_id or token.turn_id != turn_id):
                 raise NativeTurnError("interaction_scope_mismatch")
+            if self._request_deadlines.get(key,0) <= time.monotonic():
+                raise NativeTurnError("interaction_timeout")
             if authorize(token, result) is not True:
                 raise NativeTurnError("interaction_not_authorized")
             self._requests.pop(key)
         self.connection.respond(token, result, timeout=timeout)
 
-    def run_turn(self, text, *, authorize, on_request, on_resolved=None, timeout=900):
+    def run_turn(self, text, *, authorize, on_request, on_resolved=None, on_started=None,
+                 timeout=900, interaction_timeout=INTERACTION_TIMEOUT_SEC):
         """Run exactly one paid turn; callbacks must be bounded and nonblocking.
 
         on_request(token, params) registers a pending interaction, not an
         approval. The authenticated control path may call respond/steer/
         interrupt while this worker keeps reading events.
         """
+        if (type(interaction_timeout) not in (int, float) or not 0 < interaction_timeout <= INTERACTION_TIMEOUT_SEC):
+            raise NativeTurnError("invalid_interaction_timeout")
         payload = _input(text)
         with self._lock:
             if self.binding is None or self._used or self._finished:
@@ -252,7 +259,11 @@ class NativeSession:
                         self._terminal_verified = True
                         return TurnReceipt(thread_id, self._active_turn, terminal,
                                            (final_text or fallback_text)[-MAX_RESULT_TEXT:])
-                    remaining = deadline - time.monotonic()
+                    now = time.monotonic()
+                    with self._lock:
+                        if any(expires <= now for expires in self._request_deadlines.values()):
+                            raise NativeTurnError("interaction_timeout")
+                    remaining = deadline - now
                     if remaining <= 0:
                         raise NativeTurnError("turn_timeout")
                     event = self.connection.next_event(timeout=min(0.2, remaining))
@@ -264,11 +275,13 @@ class NativeSession:
                     if event.request is not None:
                         token = event.request
                         if (terminal is not None or token.method not in REQUEST_METHODS
-                                or not self._active_turn or token.thread_id != thread_id
+                                or not started or not self._active_turn or token.thread_id != thread_id
                                 or token.turn_id != self._active_turn or not isinstance(params, dict)):
                             raise NativeTurnError("unexpected_interaction_scope")
                         with self._lock:
-                            self._requests[(type(token.request_id), token.request_id)] = token
+                            key = (type(token.request_id), token.request_id)
+                            self._requests[key] = token
+                            self._request_deadlines[key] = min(deadline,time.monotonic()+interaction_timeout)
                         if on_request(token, params) is not True:
                             raise NativeTurnError("interaction_not_routed")
                         continue
@@ -279,7 +292,9 @@ class NativeSession:
                             continue
                         request_id = params.get("requestId")
                         with self._lock:
-                            self._requests.pop((type(request_id), request_id), None)
+                            key = (type(request_id), request_id)
+                            self._requests.pop(key, None)
+                            self._request_deadlines.pop(key, None)
                         if on_resolved is not None:
                             on_resolved(request_id)
                         continue
@@ -306,6 +321,8 @@ class NativeSession:
                                 raise NativeTurnError("duplicate_or_invalid_turn_start")
                             self._set_turn(turn.get("id"))
                             started = True
+                            if on_started is not None:
+                                on_started(thread_id,self._active_turn)
                         else:
                             if not started or turn.get("id") != self._active_turn:
                                 raise NativeTurnError("terminal_turn_mismatch")
@@ -315,7 +332,7 @@ class NativeSession:
                             if status == "completed" and turn.get("error") is not None:
                                 raise NativeTurnError("inconsistent_completed_turn")
                             with self._lock:
-                                if self._requests:
+                                if self._request_deadlines:
                                     raise NativeTurnError("terminal_with_unresolved_interactions")
                                 self._finished = True
                             terminal = status
@@ -337,3 +354,4 @@ class NativeSession:
             with self._lock:
                 self._finished = True
                 self._requests.clear()
+                self._request_deadlines.clear()
