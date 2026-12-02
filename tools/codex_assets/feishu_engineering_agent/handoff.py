@@ -19,7 +19,6 @@ from .native_interactions import redact_native_text
 
 TTL_SEC = 300
 _CODE = re.compile(r"[a-f0-9]{32}\Z")
-_SHA = re.compile(r"[a-f0-9]{64}\Z")
 
 
 def ensure_schema(db):
@@ -108,10 +107,13 @@ def issue(config,store,event,topic,allowed,task_id,*,direct):
     now=int(time.time())
     with store._connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        row,snapshot=_snapshot(config,db,task_id,now)
-        if ((row["tenant"],row["chat"],row["actor"],row["topic"])!=
-                (event.tenant,event.chat,event.actor,topic) or row["repository"] not in allowed):
+        owner=db.execute("SELECT c.tenant,c.chat,c.actor,c.topic,t.repository FROM tasks t "
+                         "JOIN engineering_context_tasks x ON x.task_id=t.id "
+                         "JOIN engineering_contexts c ON c.context_id=x.context_id WHERE t.id=?",(task_id,)).fetchone()
+        if (owner is None or tuple(owner)[:4]!=(event.tenant,event.chat,event.actor,topic)
+                or owner["repository"] not in allowed):
             raise IntakeRejected("交接任务不属于当前授权话题。")
+        row,snapshot=_snapshot(config,db,task_id,now)
         if db.execute("SELECT 1 FROM engineering_context_events WHERE event_key=?",(event.event_key,)).fetchone():
             raise IntakeRejected("此交接消息已处理；如需新交接码，请发送新消息。")
         if db.execute("SELECT 1 FROM engineering_attachments WHERE tenant=? AND chat=? AND actor=? AND message_id=?",
