@@ -1754,11 +1754,10 @@ class CodexRunner:
             raise FeishuCodexError("旧共享执行身份已退役；仅允许本机独立 Agent 队列")
         dedicated = True
         self.config.validate_agent_runtime()
-        from .feishu_engineering_agent.budget import (
-            BudgetError, provider_overrides, provider_session_overrides,
-        )
+        from .feishu_engineering_agent.budget import BudgetError
+        from .feishu_engineering_agent.native_session import native_server_args
         try:
-            overrides = provider_overrides(self.config)
+            codex_arguments = native_server_args(self.config)
         except BudgetError:
             raise FeishuCodexError("独立计费模型和预算未配置，禁止启动模型") from None
         repository = self.config.repository(job.repository)
@@ -1805,21 +1804,13 @@ class CodexRunner:
         )
         # A single native transport for both remote and trusted local MCP.
         # Each paid task owns its process and accounting session; no exec fallback.
-        codex_arguments = [
-            *overrides,
-            "-c", 'approval_policy="on-request"',
-            "-c", 'sandbox_workspace_write.network_access=false',
-            "-c", 'shell_environment_policy.inherit="none"',
-            "-c", 'shell_environment_policy.include_only=["PATH","HOME","LANG","LC_ALL","LC_CTYPE","TERM","TMPDIR"]',
-            "app-server", "--listen", "stdio://",
-        ]
         command = self._isolated_command(working_directory, codex_arguments,
             dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
         environment = self._execution_environment(job)
         if state.cancel_requested(job.task_id):
             raise TaskCanceled("任务在模型启动前已取消")
         before = self._observe_budget(job.task_id, "before")
-        codex_arguments[len(overrides):len(overrides)] = provider_session_overrides(before["session_id"])
+        codex_arguments = native_server_args(self.config, before["session_id"])
         command = self._isolated_command(working_directory, codex_arguments,
             dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
         if state.cancel_requested(job.task_id):
