@@ -390,8 +390,7 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
     ):
         resume_id=thread_id if stage=="second" else None
         if stage=="permission":
-            (work/"permission-reference.log").write_bytes(b"before")
-            (work/"permission-reference.log").chmod(0o600)
+            (work/"permission-output").mkdir(mode=0o700)
         try:
             observed = observe_rpc(prefix+[stage]+native_server_args(config,account,
                 goal_token_budget=2000 if stage=="goal" else 0,scoped_permissions=stage=="permission"),
@@ -438,7 +437,7 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
         if stage=="permission":
             expected.update(requests=3,verified_requests=3,permission_tool_advertised=True,
                             scoped_grant_observed=True,file_command_observed=True)
-            if (work/"permission-reference.log").read_bytes()!=b"approved-reference":
+            if (work/"permission-output/reference.log").read_bytes()!=b"approved-reference":
                 raise ProbeError("synthetic_permission_host_bytes_mismatch")
         if receipt!=expected:
             raise ProbeError("synthetic_gateway_receipt_mismatch")
