@@ -148,6 +148,9 @@ class NativeProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             root=Path(root)
             calls=[]
+            exact="018f0000-0000-7000-8000-000000000011"
+            native=root/"fixture-work/home/codex"
+            rollout=native/"sessions"/("rollout-fixture-"+exact+".jsonl")
             def observe(argv,timeout,env,diagnostic,**kwargs):
                 # The mount destination and the launched script both use this
                 # path. Only the occurrence after the sandbox separator is argv.
@@ -155,6 +158,14 @@ class NativeProbeTests(unittest.TestCase):
                 stage=child[child.index("/probe/model-fixture.py")+1]
                 self.assertIn(stage,("first","second","interaction","goal"))
                 calls.append((stage,kwargs["fixture_turn"],argv))
+                if stage=="first":
+                    rollout.parent.mkdir(mode=0o700)
+                    rollout.write_text(json.dumps({"type":"session_meta","payload":{"id":exact,"cwd":"/work"}})+"\n")
+                    rollout.chmod(0o600)
+                if stage=="second":
+                    self.assertTrue((root/"fixture-recovery/original-native"/rollout.relative_to(native)).is_file())
+                    self.assertTrue(rollout.is_file())
+                    self.assertEqual(exact,kwargs["fixture_turn"][0])
                 evidence={"requests":1,"verified_requests":1,"header_verified":True,"history_verified":True}
                 if stage=="interaction":
                     evidence.update(requests=3,verified_requests=3,question_tool_advertised=True,
@@ -163,13 +174,14 @@ class NativeProbeTests(unittest.TestCase):
                     evidence.update(requests=3,verified_requests=3,goal_tool_advertised=True,goal_completion_output=True)
                 (root/"fixture-work"/("turn-fixture-"+stage+".json")).write_text(json.dumps(evidence),encoding="utf-8")
                 return {"turn_started":True,"thread_released":True,
-                        "fixture_thread_id":"goal-thread" if stage=="goal" else ("new-thread" if stage=="interaction" else "exact-thread"),
+                        "fixture_thread_id":"goal-thread" if stage=="goal" else ("new-thread" if stage=="interaction" else exact),
                         "fixture_turn_id":"turn-"+stage,
                         "fixture_interaction_resolved":stage=="interaction",
                         "fixture_goal_completed":stage=="goal","fixture_goal_turn_count":2 if stage=="goal" else 0}
             with mock.patch.object(probe,"observe_rpc",side_effect=observe):
                 receipt=probe.exercise_synthetic_turns(Path("/usr/bin/bwrap"),Path("/trusted/codex"),root,5,{},False)
             self.assertTrue(receipt["native_thread_resumed"])
+            self.assertTrue(receipt["native_paired_restore_resumed"])
             self.assertEqual(8,receipt["synthetic_responses"])
             self.assertTrue(receipt["native_goal_completed"])
             self.assertEqual(2,receipt["native_goal_turn_count"])
@@ -180,7 +192,7 @@ class NativeProbeTests(unittest.TestCase):
             self.assertTrue(receipt["native_declined_command_not_executed"])
             self.assertEqual(0,receipt["real_model_calls"])
             self.assertIsNone(calls[0][1][0])
-            self.assertEqual("exact-thread",calls[1][1][0])
+            self.assertEqual(exact,calls[1][1][0])
             self.assertIsNone(calls[2][1][0])
             self.assertTrue(any("000000000023" in a for a in calls[2][2]))
             self.assertIn("--unshare-all",calls[0][2])
