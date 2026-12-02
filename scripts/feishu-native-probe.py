@@ -315,6 +315,47 @@ def prepare_private_home(work):
     (work / "schemas").mkdir(mode=0o700)
 
 
+def restore_fixture_history(work,root,thread_id):
+    """Exercise the production paired backup on synthetic native history.
+
+    Replace only the disposable fixture CODEX_HOME, after its process exits.
+    No live service home or Bot database is accessed.
+    """
+    import sqlite3
+    import contextlib
+    from tools.codex_assets.feishu_engineering_agent.migration import MigrationPlan,MigrationRejected,NATIVE_DIRECTORY
+    native=work/"home"/"codex"
+    private=root/"fixture-recovery"
+    private.mkdir(mode=0o700)
+    database=private/"fixture.sqlite3"
+    spool=private/"spool"
+    spool.mkdir(mode=0o700)
+    policy=private/"policy.json"
+    policy.write_text(json.dumps({"agent_codex_home":str(native)}),encoding="utf-8")
+    policy.chmod(0o600)
+    with contextlib.closing(sqlite3.connect(str(database))) as db:
+        db.execute("CREATE TABLE engineering_context_tasks(thread_id TEXT,cwd TEXT,codex_home TEXT)")
+        db.execute("INSERT INTO engineering_context_tasks VALUES (?,?,?)",(thread_id,"/work",str(native)))
+        db.commit()
+    database.chmod(0o600)
+    try:
+        plan=MigrationPlan(database,spool,policy)
+        backup=private/"paired"
+        saved=plan.backup(backup)
+        restored=plan.rehearse_restore(backup)
+        if (saved["native_thread_count"]!=1 or restored["native_thread_count"]!=1
+                or not restored["restore_rehearsed"] or not restored["native_home_present"]):
+            raise ProbeError("native_fixture_backup_receipt_mismatch")
+        native.rename(private/"original-native")
+        shutil.copytree(backup/NATIVE_DIRECTORY,native)
+        # The next real process must find the rollout in the restored tree,
+        # not the original home. That original is outside the sandbox mount.
+        if plan.inspect()["native_thread_count"]!=1:
+            raise ProbeError("native_fixture_restore_binding_mismatch")
+    except (MigrationRejected,OSError,sqlite3.Error) as exc:
+        raise ProbeError("native_fixture_paired_restore_failed: "+str(exc)[:200]) from None
+
+
 def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
     """Real CLI, two accounting generations, scripted local model response only."""
     work = root/"fixture-work"
@@ -368,10 +409,12 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
             expected.update(requests=3,verified_requests=3,goal_tool_advertised=True,goal_completion_output=True)
         if receipt!=expected:
             raise ProbeError("synthetic_gateway_receipt_mismatch")
+        if stage=="first":
+            restore_fixture_history(work,root,thread_id)
     if (work/"forbidden-approval-marker").exists():
         raise ProbeError("declined_command_executed")
     return {"native_turn_completed":True,"native_thread_resumed":True,
-            "native_history_observed":True,"accounting_header_verified":True,
+            "native_history_observed":True,"native_paired_restore_resumed":True,"accounting_header_verified":True,
             "native_question_answered":True,"native_command_declined":True,
             "native_declined_command_not_executed":True,"native_goal_completed":True,
             "native_goal_turn_count":2,"synthetic_responses":8,"real_model_calls":0}
