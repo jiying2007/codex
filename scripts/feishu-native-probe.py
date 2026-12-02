@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
 import shutil
 import signal
 import subprocess
@@ -19,7 +18,10 @@ import sys
 import tempfile
 import time
 
-MAX_FRAME = 1024 * 1024
+# Use the same transport that will drive production G1, not a second probe protocol.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.codex_assets.feishu_engineering_agent.native_rpc import NativeRpc, RpcFault
+
 MAX_SCHEMA = 64 * 1024 * 1024
 CLIENT_METHODS = frozenset((
     "initialize", "thread/list", "thread/start", "thread/resume",
@@ -81,96 +83,26 @@ def inventory(directory):
     return observations
 
 
-def _unique_pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ProbeError("duplicate_json_key")
-        result[key] = value
-    return result
-
-
-class ReadOnlyRPC:
-    """Bounded stdio client for only the three G0 messages.
-
-    A server request is unexpected in this probe; fail closed without approval.
-    Responses are matched by exact typed ID, never by a notification's contents.
-    """
-    def __init__(self, process, timeout):
-        self.process = process
-        self.deadline = time.monotonic() + timeout
-        self.buffer = bytearray()
-        self.notifications = 0
-
-    def send(self, message):
-        data = json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
-        if len(data) > 4096:
-            raise ProbeError("oversize_request")
-        self.process.stdin.write(data)
-        self.process.stdin.flush()
-
-    def receive(self):
-        with selectors.DefaultSelector() as selector:
-            selector.register(self.process.stdout, selectors.EVENT_READ)
-            while True:
-                remaining = self.deadline - time.monotonic()
-                if remaining <= 0:
-                    raise ProbeError("rpc_timeout")
-                end = self.buffer.find(b"\n")
-                if end >= 0:
-                    if end > MAX_FRAME:
-                        raise ProbeError("oversize_frame")
-                    raw = bytes(self.buffer[:end])
-                    del self.buffer[:end + 1]
-                    try:
-                        value = json.loads(raw, object_pairs_hook=_unique_pairs)
-                    except (ValueError, RecursionError) as exc:
-                        raise ProbeError("invalid_json") from exc
-                    if not isinstance(value, dict):
-                        raise ProbeError("invalid_frame")
-                    return value
-                if len(self.buffer) > MAX_FRAME:
-                    raise ProbeError("oversize_frame")
-                if not selector.select(remaining):
-                    raise ProbeError("rpc_timeout")
-                data = os.read(self.process.stdout.fileno(), 65536)
-                if not data:
-                    raise ProbeError("unexpected_eof")
-                self.buffer.extend(data)
-
-    def result(self, request_id):
-        while True:
-            frame = self.receive()
-            if "method" in frame:
-                if "id" in frame:
-                    raise ProbeError("unexpected_server_request")
-                if not isinstance(frame["method"], str) or frame["method"] == "error":
-                    raise ProbeError("unexpected_notification")
-                self.notifications += 1
-                if self.notifications > 128:
-                    raise ProbeError("notification_limit")
-                continue
-            if type(frame.get("id")) is not type(request_id) or frame.get("id") != request_id:
-                raise ProbeError("response_id_mismatch")
-            if "error" in frame or not isinstance(frame.get("result"), dict):
-                raise ProbeError("rpc_rejected")
-            return frame["result"]
-
-    def observe(self):
-        self.send({"id": "init", "method": "initialize", "params": {
-            "clientInfo": {"name": "feishu_engineering_probe",
-                           "title": "Feishu engineering probe", "version": "1"},
-            "capabilities": {"experimentalApi": True},
-        }})
-        init = self.result("init")
-        if not isinstance(init.get("userAgent"), str) or not init["userAgent"]:
-            raise ProbeError("invalid_initialize_result")
-        self.send({"method": "initialized", "params": {}})
-        self.send({"id": "list", "method": "thread/list", "params": {"limit": 1}})
-        listed = self.result("list")
-        if listed.get("data") != [] or listed.get("nextCursor") is not None:
-            raise ProbeError("unexpected_nonempty_probe_home")
-        return {"initialize": True, "empty_thread_list": True}
+def observe_readonly(connection, timeout):
+    deadline = time.monotonic() + timeout
+    def remaining():
+        value = deadline - time.monotonic()
+        if value <= 0:
+            raise ProbeError("rpc_timeout")
+        return value
+    init = connection.call("initialize", {
+        "clientInfo": {"name": "feishu_engineering_probe",
+                       "title": "Feishu engineering probe", "version": "1"},
+        "capabilities": {"experimentalApi": True},
+    }, request_id="init", timeout=remaining())
+    if not isinstance(init, dict) or not isinstance(init.get("userAgent"), str) or not init["userAgent"]:
+        raise ProbeError("invalid_initialize_result")
+    connection.notify("initialized", {}, timeout=remaining())
+    listed = connection.call("thread/list", {"limit": 1}, request_id="list", timeout=remaining())
+    if (not isinstance(listed, dict) or listed.get("data") != []
+            or listed.get("nextCursor") is not None):
+        raise ProbeError("unexpected_nonempty_probe_home")
+    return {"initialize": True, "empty_thread_list": True}
 
 
 def _stop(process):
@@ -201,7 +133,13 @@ def observe_rpc(argv, timeout, env, diagnostic=False):
                                 start_new_session=True)
         try:
             try:
-                result = ReadOnlyRPC(proc, timeout).observe()
+                connection = NativeRpc(proc)
+                try:
+                    result = observe_readonly(connection, timeout)
+                finally:
+                    connection.close()
+            except RpcFault as exc:
+                raise ProbeError(str(exc)) from None
             finally:
                 exit_code = _stop(proc)
             if exit_code != 0:
