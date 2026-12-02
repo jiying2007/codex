@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import stat
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -225,6 +226,10 @@ class AttachmentStore:
                         or (existing["repository"] and existing["repository"] not in allowed)):
                     raise AttachmentError("attachment_event_conflict")
                 return existing["attachment_id"], existing["state"], False
+            if db.execute("SELECT 1 FROM engineering_context_events e JOIN engineering_contexts c "
+                          "ON e.context_id=c.context_id WHERE c.tenant=? AND c.chat=? AND c.actor=? AND e.message_id=?",
+                          scope + (event.event_id,)).fetchone():
+                raise AttachmentError("attachment_event_conflicts_with_text")
             ctx = db.execute("SELECT context_id,repo FROM engineering_contexts "
                              "WHERE tenant=? AND chat=? AND actor=? AND topic=?", scope + (topic,)).fetchone()
             now = int(time.time())
@@ -262,6 +267,8 @@ class AttachmentStore:
             return identity, state
         path = None
         part = None
+        created_part = False
+        created_file = False
         try:
             path = self._file(identity)
             part = path.with_name(identity + ".part")
@@ -269,8 +276,12 @@ class AttachmentStore:
             total = 0
             deadline = time.monotonic() + 120
             descriptor = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            created_part = True
             with os.fdopen(descriptor, "wb") as stream:
                 with open_stream(event.event_id, attachment) as source:
+                    length = getattr(source, "headers", {}).get("Content-Length")
+                    if length is not None and (not length.isdecimal() or not 0 < int(length) <= MAX_INPUT):
+                        raise AttachmentError("attachment_size_limit")
                     while True:
                         if time.monotonic() >= deadline:
                             raise AttachmentError("attachment_download_timeout")
@@ -284,13 +295,17 @@ class AttachmentStore:
                             raise AttachmentError("attachment_size_limit")
                         digest.update(block)
                         stream.write(block)
+                    if length is not None and total != int(length):
+                        raise AttachmentError("attachment_incomplete_download")
                 if not total:
                     raise AttachmentError("empty_attachment")
                 stream.flush()
                 os.fsync(stream.fileno())
             # Link, rather than overwrite, an existing target.
             os.link(part, path, follow_symlinks=False)
+            created_file = True
             part.unlink()
+            created_part = False
             descriptor = os.open(str(self.root), os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(descriptor)
@@ -305,8 +320,8 @@ class AttachmentStore:
             return identity, "ready"
         except Exception:
             # A failed receipt is never mounted. No automatic duplicate download.
-            for candidate in (part, path):
-                if candidate is not None:
+            for candidate, owned in ((part, created_part), (path, created_file)):
+                if owned and candidate is not None:
                     try:
                         candidate.unlink()
                     except OSError:
