@@ -717,6 +717,7 @@ def build_codex_prompt(
     max_chars: int,
     source_context: str = "",
     edit_strategy: str = "worktree",
+    output_stage: bool = False,
 ) -> str:
     task = task.strip()
     if not task:
@@ -738,6 +739,10 @@ def build_codex_prompt(
             "仅在当前隔离 worktree 内修改。禁止推送、创建 PR、修改远端、访问凭据或写入工作目录之外。\n"
             "禁止自行提交；完成后由受控服务执行验证和本地提交。"
         )
+        if output_stage:
+            access_instruction = access_instruction.replace("禁止推送、创建 PR、修改远端、访问凭据或写入工作目录之外。",
+                "禁止推送、创建 PR、修改远端、访问凭据；只允许写当前worktree及专用产物目录 /tmp/feishu-output。")
+            access_instruction += "\n需要回传的报告、日志或构建产物复制到 /tmp/feishu-output，最多8个普通文件，每个20MiB；不放入Git，不复制密钥。"
     else:
         raise FeishuCodexError("edit 仅允许隔离 worktree")
     linked_context = (
@@ -1273,6 +1278,7 @@ def sandbox_command(
     config: BotConfig, working_directory: pathlib.Path, arguments: Sequence[str],
     *, dedicated: bool = False, writable_workdir: bool = True, verification: bool = False,
     attachment_mounts: Sequence[Tuple[pathlib.Path, str]] = (),
+    artifact_stage: Optional[pathlib.Path] = None,
 ) -> List[str]:
     """Positive filesystem allowlist; never mount the host root or user HOME."""
     if not dedicated and not verification:
@@ -1307,7 +1313,9 @@ def sandbox_command(
             or any(repo.worktree_root is not None and _overlaps(attachment_root, repo.worktree_root)
                    for repo in config.repositories.values())):
         raise FeishuCodexError("私有附件目录不能与可写工作区或原生运行目录重叠")
-    protected = list(config.deny_read_paths) + [attachment_root]
+    from .feishu_engineering_agent.artifacts import staging_root
+    output_root = staging_root(config)
+    protected = list(config.deny_read_paths) + [attachment_root, output_root]
     if config.agent_codex_home is not None:
         protected.append(config.agent_codex_home)
     for repo in config.repositories.values():
@@ -1345,6 +1353,8 @@ def sandbox_command(
     # hide the entire attachment store; only exact per-task files are bound.
     if attachment_root.exists() and attachment_root not in deny_paths:
         deny_paths.append(attachment_root)
+    if output_root.exists() and output_root not in deny_paths:
+        deny_paths.append(output_root)
     deny_files = []
     if dedicated or verification:
         if dedicated and config.agent_codex_home is None:
@@ -1408,6 +1418,15 @@ def sandbox_command(
                 raise FeishuCodexError("附件挂载不是私有普通文件")
             targets.add(target)
             command.extend(["--ro-bind", str(source), target])
+    if artifact_stage is not None:
+        if verification or not dedicated or not writable_workdir:
+            raise FeishuCodexError("产物写入只允许隔离编辑任务")
+        from .feishu_engineering_agent.artifacts import validate_stage, OUTPUT_PATH
+        try:
+            validate_stage(config,artifact_stage)
+        except (ValueError,OSError):
+            raise FeishuCodexError("产物暂存路径不安全") from None
+        command.extend(["--bind",str(artifact_stage),OUTPUT_PATH])
     command.extend(["--chdir", str(working_directory), "--", *arguments])
     return command
 
@@ -1667,10 +1686,11 @@ class CodexRunner:
 
     def _isolated_command(self, working_directory: pathlib.Path, codex_arguments: Sequence[str],
                           *, dedicated: bool = False, writable_workdir: bool = True,
-                          attachment_mounts: Sequence[Tuple[pathlib.Path, str]] = ()) -> List[str]:
+                          attachment_mounts: Sequence[Tuple[pathlib.Path, str]] = (),
+                          artifact_stage: Optional[pathlib.Path] = None) -> List[str]:
         return sandbox_command(self.config, working_directory, [self.config.codex_bin, *codex_arguments],
                                dedicated=dedicated, writable_workdir=writable_workdir,
-                               attachment_mounts=attachment_mounts)
+                               attachment_mounts=attachment_mounts, artifact_stage=artifact_stage)
 
     def _execution_environment(self, job: BotJob) -> Dict[str, str]:
         if not job.sender_open_id.startswith("agent:"):
@@ -1794,13 +1814,19 @@ class CodexRunner:
             if resume_target is None:
                 working_directory, branch_name = self.worktrees.prepare(job.task_id, repository)
             before_snapshot = self.worktrees.snapshot(working_directory)
+        if persistent_session and job.mode == "edit":
+            from .feishu_engineering_agent.artifacts import prepare_stage
+            try:
+                attachment_options["artifact_stage"] = prepare_stage(self.config,job.task_id)
+            except (OSError,ValueError):
+                raise FeishuCodexError("产物暂存准备失败；未启动模型") from None
         prompt = build_codex_prompt(
             job.task,
             self.config.bot_name,
             job.mode,
             self.config.max_prompt_chars,
             source_context,
-            edit_strategy=repository.edit_strategy,
+            edit_strategy=repository.edit_strategy, output_stage="artifact_stage" in attachment_options,
         )
         # A single native transport for both remote and trusted local MCP.
         # Each paid task owns its process and accounting session; no exec fallback.
@@ -2339,6 +2365,8 @@ class FeishuCodexBot:
                             db.execute("DELETE FROM engineering_context_note_inputs WHERE expires_at<=?", (now,))
                     if self._attachments is not None:
                         self._attachments.cleanup()
+                        from .feishu_engineering_agent.artifacts import cleanup_stages
+                        cleanup_stages(self.config,self.store)
                 except (OSError, sqlite3.Error, ValueError):
                     print("[WARN] private_input_expiry_failed", flush=True)
 
@@ -2689,9 +2717,19 @@ class FeishuCodexBot:
                         self.store.record_result(job.task_id, result.branch_name, result.commit_hash, result.worktree_path)
                     if remote is not None:
                         self._engineering_executor.finish(job, result, resume_target)
+                    artifact_note = ""
+                    if remote is not None and self._attachments is not None:
+                        from .feishu_engineering_agent.artifacts import publish_artifacts
+                        try:
+                            records = publish_artifacts(self.config,self.store,job.task_id,remote,result.text)
+                            if records:
+                                artifact_note = "\n产物已登记（仅在任务完成后可于授权单聊使用 /file ID 重取）：\n" + "\n".join(
+                                    item["id"]+" "+item["name"]+" "+str(item["size"])+"B" for item in records)
+                        except Exception:
+                            artifact_note = "\n产物未通过完整性/敏感内容/配额检查或登记失败；未自动外发，不重跑研发。"
                     output = self.store.complete_with_output(job.task_id, result.text)
                     try:
-                        self._send_chunks(job.chat_id, output, job.message_id)
+                        self._send_chunks(job.chat_id, output+artifact_note, job.message_id)
                     except Exception:
                         # Completion and its output are already durable. A
                         # notification failure cannot invalidate that receipt.

@@ -708,6 +708,76 @@ class FeishuCodexBotTest(unittest.TestCase):
             self.assertEqual("completed",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=?",
                                                     (task_id,)).fetchone()[0])
 
+    def test_generated_report_and_artifacts_are_only_retrievable_after_exact_completed_task(self):
+        from tools.codex_assets.feishu_engineering_agent.models import InboundEvent
+        from tools.codex_assets.feishu_engineering_agent.attachments import AttachmentStore, AttachmentError, snapshot_inputs
+        from tools.codex_assets.feishu_engineering_agent.artifacts import publish_artifacts,prepare_stage
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        self.policy["repositories"]["codex"].update(
+            allowed_modes=["explain","review","edit"],edit_strategy="worktree",
+            worktree_root=str(self.tmp.parent / (self.tmp.name+"-out-worktrees")),commit_enabled=True,
+            verification_commands=[["git","diff","--check"]])
+        cfg = self.agent_config()
+        store = feishu_codex_bot.StateStore(cfg.state_db)
+        bot = feishu_codex_bot.FeishuCodexBot(cfg,mock.Mock(),mock.Mock(),store)
+        task = self.event(message_id="om_artifact_task",text="修复日志异常")
+        task.header = types.SimpleNamespace(tenant_key="tenant")
+        task.event.message.chat_type = "p2p"
+        bot.on_message(task)
+        task_id = store.pending()[0]["id"]
+        self.assertTrue(store.claim_queued(task_id))
+        binding = bot._engineering_executor.binding(task_id)
+        stage = prepare_stage(cfg,task_id)
+        (stage/"firmware.bin").write_bytes(b"fixture firmware")
+        (stage/"runtime.log").write_bytes(b"fixture log")
+        records = publish_artifacts(cfg,store,task_id,binding,"fixture report")
+        self.assertEqual({"firmware.bin","runtime.log","task-"+str(task_id)+"-report.md"},{x["name"] for x in records})
+        self.assertFalse(stage.exists())
+        attachments = AttachmentStore(store)
+        event = InboundEvent("feishu_message","tenant",cfg.target_chat_id,"ou_owner","om_artifact_get","/file "+records[0]["id"])
+        self.assertEqual([],attachments.list_files(event,"root:om_artifact_task",frozenset({"codex"})))
+        with self.assertRaises(AttachmentError):
+            attachments.send(event,"root:om_artifact_task",frozenset({"codex"}),records[0]["id"],lambda *_:None)
+        store.complete_with_output(task_id,"fixture report")
+        self.assertEqual(3,len(attachments.list_files(event,"root:om_artifact_task",frozenset({"codex"}))))
+        received = []
+        self.assertEqual("sent",attachments.send(event,"root:om_artifact_task",frozenset({"codex"}),records[0]["id"],
+                                                lambda name,stream:received.append((name,stream.read()))))
+        self.assertEqual(records[0]["sha256"],hashlib.sha256(received[0][1]).hexdigest())
+        with store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.assertEqual([],snapshot_inputs(db,binding["context_id"],"codex"))
+
+    def test_artifact_stage_rejects_secret_and_symlink_before_registration(self):
+        from tools.codex_assets.feishu_engineering_agent.attachments import AttachmentError
+        from tools.codex_assets.feishu_engineering_agent.artifacts import publish_artifacts,prepare_stage
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        self.policy["repositories"]["codex"].update(
+            allowed_modes=["explain","review","edit"],edit_strategy="worktree",
+            worktree_root=str(self.tmp.parent / (self.tmp.name+"-out-worktrees")),commit_enabled=True,
+            verification_commands=[["git","diff","--check"]])
+        cfg = self.agent_config()
+        store = feishu_codex_bot.StateStore(cfg.state_db)
+        bot = feishu_codex_bot.FeishuCodexBot(cfg,mock.Mock(),mock.Mock(),store)
+        task = self.event(message_id="om_artifact_secret",text="修复日志异常")
+        task.header = types.SimpleNamespace(tenant_key="tenant")
+        task.event.message.chat_type = "p2p"
+        bot.on_message(task)
+        task_id = store.pending()[0]["id"]
+        self.assertTrue(store.claim_queued(task_id))
+        binding = bot._engineering_executor.binding(task_id)
+        stage = prepare_stage(cfg,task_id)
+        bad = stage/"runtime.log"
+        bad.write_bytes(cfg.agent_openai_api_key.encode())
+        with self.assertRaises(AttachmentError):
+            publish_artifacts(cfg,store,task_id,binding,"fixture report")
+        bad.unlink()
+        bad.symlink_to(cfg.state_db)
+        with self.assertRaises(AttachmentError):
+            publish_artifacts(cfg,store,task_id,binding,"fixture report")
+        with store._connect() as db:
+            self.assertEqual(0,db.execute("SELECT COUNT(*) FROM engineering_task_artifacts").fetchone()[0])
+
     def test_agent_intake_rejects_in_place_edit_before_execution(self) -> None:
         self.policy["repositories"]["codex"].update(
             {
