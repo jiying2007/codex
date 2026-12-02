@@ -354,8 +354,8 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
             "native_declined_command_not_executed":True,"synthetic_responses":5,"real_model_calls":0}
 
 
-def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_sandbox=False, exercise_turn_fixture=False):
-    bwrap = shutil.which("bwrap")
+def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_sandbox=False, exercise_turn_fixture=False, bwrap_bin="bwrap"):
+    bwrap = shutil.which(bwrap_bin)
     if not bwrap:
         raise ProbeError("bubblewrap_unavailable")
     codex = Path(codex_bin).resolve(strict=True)
@@ -434,6 +434,7 @@ def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex-bin", required=True, help="trusted standalone native executable")
+    parser.add_argument("--bwrap-bin",default="bwrap",help="trusted configured Bubblewrap executable")
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--diagnostic", action="store_true",
                         help="opt-in bounded stderr for isolated reference runner only; do not publish host diagnostics")
@@ -449,7 +450,7 @@ def main():
     if not 1 <= args.timeout <= 120:
         parser.error("--timeout must be 1..120 seconds")
     try:
-        result = probe(args.codex_bin, args.timeout, args.diagnostic, args.exercise_thread,args.exercise_sandbox,args.exercise_turn_fixture)
+        result = probe(args.codex_bin, args.timeout, args.diagnostic, args.exercise_thread,args.exercise_sandbox,args.exercise_turn_fixture,args.bwrap_bin)
     except (ProbeError, OSError, subprocess.SubprocessError) as exc:
         result = {"status": "BLOCKED", "reason": str(exc) if isinstance(exc, ProbeError)
                   else type(exc).__name__, "model_calls": 0, "production_qualified": False}
