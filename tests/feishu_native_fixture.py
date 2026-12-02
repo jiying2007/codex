@@ -39,6 +39,8 @@ reply(req, {"thread":{"id":tid,"cwd":expected_cwd,"ephemeral":False,
             "approvalPolicy":"on-request","approvalsReviewer":"user"})
 req = read()
 if case in ("goal","goal_budget"):
+    if case=="goal_budget":
+        turn="018f0000-0000-7000-8000-000000000014"
     assert req["method"]=="thread/goal/set"
     assert req["params"]["threadId"]==tid and req["params"]["origin"]=="user"
     objective=req["params"]["objective"]
