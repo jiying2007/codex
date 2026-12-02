@@ -724,6 +724,60 @@ class FeishuCodexBotTest(unittest.TestCase):
         self.assertEqual("core.hooksPath", child_env["GIT_CONFIG_KEY_0"])
         self.assertEqual("never", child_env["GIT_CONFIG_VALUE_1"])
 
+    def test_remote_native_question_through_authenticated_feishu_ingress(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tools.codex_assets.feishu_engineering_agent.models import InboundEvent, IntakeRejected
+        self.policy.update(engineering_enabled=True, rate_limit_count=10)
+        cfg = self.agent_config()
+        store = feishu_codex_bot.StateStore(cfg.state_db)
+        transport = mock.Mock()
+        runner = feishu_codex_bot.CodexRunner(cfg)
+        bot = feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        task = self.event(message_id="om_native_task",text="分析日志异常")
+        task.header = types.SimpleNamespace(tenant_key="tenant")
+        task.event.message.chat_type = "p2p"
+        bot.on_message(task)
+        task_id = store.pending()[0]["id"]
+        job = bot._decode_job(bot.spool.get(task_id),store.queued_task(task_id))
+        self.assertTrue(store.claim_queued(task_id))
+        with self.native_process_fixture(case="question") as (_, processes):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(runner.run,job,"",persistent_session=True)
+                deadline = time.monotonic() + 8
+                identity = ""
+                while time.monotonic() < deadline:
+                    with store._connect() as db:
+                        row = db.execute("SELECT interaction_id,status FROM engineering_native_interactions WHERE task_id=?",
+                                         (task_id,)).fetchone()
+                    if row is not None and row["status"] == "pending":
+                        identity = row["interaction_id"]
+                        break
+                    if future.done():
+                        future.result()
+                    time.sleep(.02)
+                self.assertTrue(identity)
+                wrong = InboundEvent("feishu_message","tenant",cfg.target_chat_id,
+                                     "ou_other","om_wrong",'/answer '+identity+' {"route":"A"}')
+                with self.assertRaises(IntakeRejected):
+                    bot._native_interactions.respond(wrong,"root:om_native_task",frozenset({"codex"}),
+                                                     identity,"answer",'{"route":"A"}')
+                answer = self.event(message_id="om_native_answer",text='/answer '+identity+' {"route":"A"}')
+                answer.header = task.header
+                answer.event.message.chat_type = "p2p"
+                answer.event.message.root_id = "om_native_task"
+                bot.on_message(answer)
+                result = future.result(timeout=15)
+                self.assertEqual("完成",result.text)
+                self.assertEqual("018f0000-0000-7000-8000-000000000011",result.thread_id)
+        self.assertEqual(0,processes[0].returncode)
+        with store._connect() as db:
+            row = db.execute("SELECT status,decision_sha256 FROM engineering_native_interactions WHERE interaction_id=?",
+                             (identity,)).fetchone()
+            self.assertEqual("resolved",row["status"])
+            self.assertEqual(64,len(row["decision_sha256"]))
+            self.assertEqual("completed",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=?",
+                                                    (task_id,)).fetchone()[0])
+
     def test_agent_intake_rejects_in_place_edit_before_execution(self) -> None:
         self.policy["repositories"]["codex"].update(
             {
