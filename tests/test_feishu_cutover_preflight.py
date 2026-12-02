@@ -66,7 +66,7 @@ class CutoverPreflightTests(unittest.TestCase):
         )
         self.env.chmod(0o600)
 
-    def observe(self, expected_sha=None, service=None):
+    def observe(self, expected_sha=None, service=None, exercise_native=False):
         sha = "a" * 40
         service = service or {
             "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
@@ -75,7 +75,7 @@ class CutoverPreflightTests(unittest.TestCase):
         }
         with mock.patch.object(PREFLIGHT, "service_observation", side_effect=[service, service]), \
                 mock.patch.object(PREFLIGHT, "command", side_effect=[sha, ""]):
-            return PREFLIGHT.probe(self.root, self.env, expected_sha=expected_sha)
+            return PREFLIGHT.probe(self.root, self.env, expected_sha=expected_sha,exercise_native=exercise_native)
 
     def test_probe_is_read_only_redacted_and_compares_exact_sha(self):
         sha = "a" * 40
@@ -124,6 +124,87 @@ class CutoverPreflightTests(unittest.TestCase):
             "github-token-must-not-appear",
         ):
             self.assertNotIn(secret, encoded)
+
+    def test_native_observation_requires_exact_sha_and_disabled_model_policy(self):
+        with mock.patch.object(PREFLIGHT,"native_observation",return_value={"status":"PASS","production_qualified":False}) as launch:
+            self.assertEqual("BLOCKED",self.observe(exercise_native=True)["native_reference"]["status"])
+            self.assertEqual("BLOCKED",self.observe("b"*40,exercise_native=True)["native_reference"]["status"])
+            launch.assert_not_called()
+            result=self.observe("a"*40,exercise_native=True)
+            self.assertEqual("PASS",result["native_reference"]["status"])
+            self.assertFalse(result["cutover_proven"])
+            self.assertEqual("operator_path_not_service_proof",launch.call_args.args[-1])
+            payload=json.loads(self.policy.read_text())
+            payload["agent_intake_enabled"]=True
+            self.policy.write_text(json.dumps(payload))
+            self.assertEqual("BLOCKED",self.observe("a"*40,exercise_native=True)["native_reference"]["status"])
+            self.assertEqual(1,launch.call_count)
+            self.assertFalse(self.db.exists())
+
+    def native_fixture(self):
+        codex=self.root/"fixture-codex"
+        bwrap=self.root/"fixture-bwrap"
+        for path in (codex,bwrap):
+            path.write_bytes(b"\x7fELFsynthetic-executable")
+            path.chmod(0o700)
+        scripts=self.root/"scripts"
+        scripts.mkdir()
+        (scripts/"feishu-native-probe.py").write_text("# fixture\n")
+        values={"FEISHU_CODEX_BIN":str(codex),"FEISHU_APP_SECRET":"secret-must-not-pass"}
+        policy={"isolation_bin":str(bwrap)}
+        rpc={name:True for name in ("initialize","empty_thread_list","isolated_thread_created",
+             "thread_released","effective_policy_verified","native_attachment_read_only_verified",
+             "native_artifact_stage_write_verified","native_command_host_bytes_verified",
+             "production_args_workspace_thread")}
+        rpc["synthetic_turns"]={name:True for name in ("native_turn_completed","native_thread_resumed",
+             "native_history_observed","accounting_header_verified","native_question_answered",
+             "native_command_declined","native_declined_command_not_executed")}
+        rpc["synthetic_turns"].update(real_model_calls=0,synthetic_responses=5)
+        receipt={"status":"PASS","production_qualified":False,"model_calls":0,"codex_version":"codex-cli 0.169.0",
+                 "rpc":rpc,"schema":{name:{"missing":[],"sha256":"a"*64} for name in
+                     ("ClientRequest","ServerRequest","ServerNotification")},
+                 "untrusted_extra":"secret-must-not-pass"}
+        return codex,bwrap,values,policy,receipt
+
+    def test_native_observation_uses_exact_elfs_without_private_environment(self):
+        codex,bwrap,values,policy,receipt=self.native_fixture()
+        completed=mock.Mock(returncode=0,stdout=json.dumps(receipt).encode())
+        with mock.patch.object(PREFLIGHT.subprocess,"run",return_value=completed) as launch:
+            result=PREFLIGHT.native_observation(self.root,values,policy,"/usr/bin:/bin","fixture")
+        self.assertEqual("PASS",result["status"])
+        self.assertTrue(result["native_turn_resume"])
+        self.assertTrue(result["native_question_answer"])
+        self.assertFalse(result["production_qualified"])
+        self.assertFalse(result["model_called"])
+        self.assertNotIn("secret-must-not-pass",json.dumps(result))
+        self.assertNotIn(str(self.root),json.dumps(result))
+        args=launch.call_args.args[0]
+        self.assertEqual(str(codex),args[args.index("--codex-bin")+1])
+        self.assertEqual(str(bwrap),args[args.index("--bwrap-bin")+1])
+        self.assertIn("--exercise-turn-fixture",args)
+        self.assertEqual({"PATH":"/usr/local/bin:/usr/bin:/bin","LANG":"C.UTF-8"},
+                         launch.call_args.kwargs["env"])
+
+    def test_native_observation_rejects_wrapper_changed_binary_and_unqualified_receipt(self):
+        codex,bwrap,values,policy,receipt=self.native_fixture()
+        codex.write_text("#!/bin/sh\nexit 0\n")
+        with mock.patch.object(PREFLIGHT.subprocess,"run") as launch:
+            result=PREFLIGHT.native_observation(self.root,values,policy,"/usr/bin:/bin","fixture")
+            self.assertEqual("BLOCKED",result["status"])
+            launch.assert_not_called()
+        codex.write_bytes(b"\x7fELFfixture")
+        receipt["model_calls"]=1
+        with mock.patch.object(PREFLIGHT.subprocess,"run",return_value=mock.Mock(
+                returncode=0,stdout=json.dumps(receipt).encode())):
+            self.assertEqual("BLOCKED",PREFLIGHT.native_observation(
+                self.root,values,policy,"/usr/bin:/bin","fixture")["status"])
+        receipt["model_calls"]=0
+        def changed(*args,**kwargs):
+            codex.write_bytes(b"\x7fELFchanged")
+            return mock.Mock(returncode=0,stdout=json.dumps(receipt).encode())
+        with mock.patch.object(PREFLIGHT.subprocess,"run",side_effect=changed):
+            self.assertEqual("BLOCKED",PREFLIGHT.native_observation(
+                self.root,values,policy,"/usr/bin:/bin","fixture")["status"])
 
     def test_weak_systemd_unit_properties_are_explicit_blockers(self):
         service = {
