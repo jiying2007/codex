@@ -450,7 +450,7 @@ class FeishuCodexBotTest(unittest.TestCase):
         with store._connect() as db:
             remote = insert_legacy_task(db, "om_remote", f"agent:{os.getuid()}", "codex", "review")
         self.assertIsNone(store.agent_task_detail(remote, f"agent:{os.getuid()}"))
-        self.assertFalse(store.cancel_agent_queued(remote, f"agent:{os.getuid()}"))
+        self.assertEqual("missing",store.request_agent_cancel(remote,f"agent:{os.getuid()}",local_only=True))
         self.assertEqual("queued", store.task_status(remote))
 
     def test_worktree_strategy_requires_isolated_root(self) -> None:
@@ -504,7 +504,7 @@ class FeishuCodexBotTest(unittest.TestCase):
         _config, store, _bot, job = self.queued_agent("state-cancel-1")
         task_id = job.task_id
         self.assertEqual("queued", store.task_status(task_id))
-        self.assertTrue(store.cancel_agent_queued(task_id, f"agent:{os.getuid()}"))
+        self.assertEqual("canceled",store.request_agent_cancel(task_id,f"agent:{os.getuid()}",local_only=True))
         self.assertEqual("canceled", store.task_status(task_id))
 
     def test_state_store_creates_private_db_and_refuses_unsafe_existing_state(self) -> None:
@@ -843,6 +843,119 @@ class FeishuCodexBotTest(unittest.TestCase):
             db.execute("UPDATE engineering_task_outputs SET body='changed' WHERE task_id=?",(task_id,))
         with self.assertRaises(IntakeRejected):
             redeem(cfg,store,changed)
+
+    def test_worker_completion_outbox_recovers_same_uuid_without_model_replay(self):
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        cfg=dataclasses.replace(self.agent_config(),reply_chunk_chars=500)
+        store=feishu_codex_bot.StateStore(cfg.state_db)
+        transport=mock.Mock()
+        transport.resolve_sources.return_value=""
+        runner=feishu_codex_bot.CodexRunner(cfg)
+        bot=feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        task=self.event(message_id="om_outbox_task",text="分析启动异常")
+        task.header=types.SimpleNamespace(tenant_key="tenant")
+        task.event.message.chat_type="p2p"
+        bot.on_message(task)
+        bot.refill_pending()
+        job=bot.jobs.get_nowait()
+        with native_process_fixture(self,answer="r"*1200) as (popen,processes), \
+                mock.patch.object(bot.jobs,"get",side_effect=[job,SystemExit]), \
+                mock.patch.object(bot.jobs,"task_done"):
+            with self.assertRaises(SystemExit):
+                bot.worker()
+        self.assertEqual("completed",store.task_status(job.task_id))
+        self.assertEqual(1,popen.call_count)
+        transport.send_result_chunk.assert_not_called()
+        with store._connect() as db:
+            rows=list(db.execute("SELECT * FROM engineering_result_outbox ORDER BY sequence"))
+        self.assertEqual(3,len(rows))
+        self.assertTrue(all(x["status"]=="pending" and x["attempts"]==0 for x in rows))
+        ids=[x["reply_uuid"] for x in rows]
+        transport.send_result_chunk.side_effect=[OSError("fixture connection"),"om_reply_1","om_reply_2","om_reply_3"]
+        self.assertTrue(bot._result_outbox.dispatch_once())
+        with store._connect() as db:
+            first=db.execute("SELECT * FROM engineering_result_outbox WHERE sequence=0").fetchone()
+            self.assertEqual("pending",first["status"])
+            self.assertEqual(1,first["attempts"])
+            self.assertEqual(ids[0],first["reply_uuid"])
+            # Crash after durable claim, before any further receipt.
+            db.execute("UPDATE engineering_result_outbox SET status='sending',next_attempt=0 WHERE sequence=0")
+        restarted=feishu_codex_bot.FeishuCodexBot(cfg,transport,mock.Mock(),store)
+        restarted.recover_pending()
+        restarted._result_outbox.recover()
+        self.assertTrue(restarted.jobs.empty())
+        for _ in range(3):
+            self.assertTrue(restarted._result_outbox.dispatch_once())
+        restarted.runner.run.assert_not_called()
+        calls=transport.send_result_chunk.call_args_list
+        self.assertEqual([ids[0],ids[0],ids[1],ids[2]],[x.args[3] for x in calls])
+        self.assertTrue(all(x.args[0]==cfg.target_chat_id and x.args[2]=="om_outbox_task" for x in calls))
+        self.assertEqual(calls[0].args[1],calls[1].args[1])
+        with store._connect() as db:
+            rows=list(db.execute("SELECT status,body,remote_message_id FROM engineering_result_outbox ORDER BY sequence"))
+            self.assertEqual(["sent"]*3,[x["status"] for x in rows])
+            self.assertEqual([""]*3,[x["body"] for x in rows])
+            self.assertEqual(["om_reply_1","om_reply_2","om_reply_3"],[x["remote_message_id"] for x in rows])
+
+    def test_result_outbox_expiry_and_recall_are_fail_closed(self):
+        from tools.codex_assets.feishu_engineering_agent.attachments import AttachmentStore
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        cfg=self.agent_config()
+        store=feishu_codex_bot.StateStore(cfg.state_db)
+        transport=mock.Mock()
+        runner=feishu_codex_bot.CodexRunner(cfg)
+        bot=feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        for mid in ("om_expired_result","om_revoked_result","om_policy_changed_result"):
+            task=self.event(message_id=mid,text="分析启动异常")
+            task.header=types.SimpleNamespace(tenant_key="tenant")
+            task.event.message.chat_type="p2p"
+            bot.on_message(task)
+            bot.refill_pending()
+            job=bot.jobs.get_nowait()
+            self.assertTrue(store.claim_queued(job.task_id))
+            with native_process_fixture(self,answer="fixture report"):
+                result=runner.run(job,"",persistent_session=True)
+            bot._engineering_executor.finish(job,result,None)
+            store.complete_with_output(job.task_id,result.text,notification_config=cfg)
+            if mid=="om_expired_result":
+                with store._connect() as db:
+                    db.execute("UPDATE engineering_result_outbox SET expires_at=0 WHERE task_id=?",(job.task_id,))
+            elif mid=="om_revoked_result":
+                AttachmentStore(store).recall_message("tenant",cfg.target_chat_id,mid)
+            else:
+                with store._connect() as db:
+                    db.execute("UPDATE engineering_context_tasks SET policy_sha256=? WHERE task_id=?",
+                               ("b"*64,job.task_id))
+            self.assertFalse(bot._result_outbox.dispatch_once())
+            self.assertEqual("completed",store.task_status(job.task_id))
+        transport.send_result_chunk.assert_not_called()
+        with store._connect() as db:
+            rows=list(db.execute("SELECT status,body FROM engineering_result_outbox ORDER BY task_id"))
+            self.assertEqual(["unknown","revoked","revoked"],[x["status"] for x in rows])
+            self.assertEqual(["","",""],[x["body"] for x in rows])
+
+    def test_result_outbox_sdk_reply_uses_stable_uuid_and_exact_chat_receipt(self):
+        import uuid
+        from lark_oapi.api.im.v1 import ReplyMessageRequest,ReplyMessageRequestBody
+        transport=object.__new__(feishu_codex_bot.FeishuTransport)
+        transport.config=self.config()
+        transport.ReplyMessageRequest=ReplyMessageRequest
+        transport.ReplyMessageRequestBody=ReplyMessageRequestBody
+        transport.client=mock.Mock()
+        response=transport.client.im.v1.message.reply.return_value
+        response.success.return_value=True
+        response.data=types.SimpleNamespace(chat_id=transport.config.target_chat_id,message_id="om_actual_reply")
+        identity=str(uuid.uuid4())
+        self.assertEqual("om_actual_reply",transport.send_result_chunk(
+            transport.config.target_chat_id,"fixture text","om_origin",identity))
+        request=transport.client.im.v1.message.reply.call_args.args[0]
+        self.assertEqual(identity,request.request_body.uuid)
+        self.assertTrue(request.request_body.reply_in_thread)
+        self.assertEqual({"text":"fixture text"},json.loads(request.request_body.content))
+        response.data.chat_id="oc_wrong"
+        with self.assertRaises(feishu_codex_bot.FeishuCodexError):
+            transport.send_result_chunk(transport.config.target_chat_id,"fixture text","om_origin",identity)
+        transport.client.im.v1.message.create.assert_not_called()
 
     def test_generated_report_and_artifacts_are_only_retrievable_after_exact_completed_task(self):
         from tools.codex_assets.feishu_engineering_agent.models import InboundEvent

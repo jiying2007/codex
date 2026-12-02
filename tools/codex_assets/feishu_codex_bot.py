@@ -861,6 +861,8 @@ class StateStore:
             )
             from .feishu_engineering_agent.native_interactions import ensure_native_schema
             ensure_native_schema(connection)
+            from .feishu_engineering_agent.outbox import ensure_schema as ensure_outbox_schema
+            ensure_outbox_schema(connection)
 
     def record_result(self, task_id: int, branch_name: str, commit_hash: str, worktree_path: pathlib.Path) -> None:
         with self._connect() as connection:
@@ -1114,12 +1116,14 @@ class StateStore:
         return {"task_id":task_id,"status":"abandoned","evidence_sha256":evidence_sha256,
                 "model_replayed":False,"completion_claimed":False}
 
-    def request_agent_cancel(self, task_id: int, sender: str) -> str:
+    def request_agent_cancel(self, task_id: int, sender: str, *, local_only: bool=False) -> str:
         """Exact durable cancellation, including a running task before Popen."""
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT status FROM tasks WHERE id=? AND sender_open_id=?",
-                                     (task_id,sender)).fetchone()
+            sql="SELECT status FROM tasks WHERE id=? AND sender_open_id=?"
+            if local_only:
+                sql+=" AND message_id LIKE 'agent:%'"
+            row=connection.execute(sql,(task_id,sender)).fetchone()
             if row is None:
                 return "missing"
             status = row["status"]
@@ -1137,7 +1141,7 @@ class StateStore:
         with self._connect() as connection:
             return connection.execute("SELECT 1 FROM task_cancel_requests WHERE task_id=?", (task_id,)).fetchone() is not None
 
-    def complete_with_output(self, task_id: int, text: str) -> str:
+    def complete_with_output(self, task_id: int, text: str, *, notification_config=None, artifact_note='') -> str:
         # Exact result can be re-read after a failed Feishu reply without a model
         # retry. Persist before acknowledging completion.
         if len(text) > 24000:
@@ -1159,16 +1163,17 @@ class StateStore:
             connection.execute("DELETE FROM engineering_task_outputs WHERE expires_at<=?", (now,))
             connection.execute("INSERT INTO engineering_task_outputs VALUES (?,?,?,?)",
                                (task_id,text,digest,now + 7 * 24 * 60 * 60))
+            if notification_config is not None:
+                from .feishu_engineering_agent.outbox import enqueue
+                enqueue(notification_config,connection,task_id,text,artifact_note)
         return text
 
-    def cancel_agent_queued(self, task_id: int, sender: str) -> bool:
-        with self._connect() as connection:
-            cursor = connection.execute(
-                "UPDATE tasks SET status='canceled',error_kind='AgentCancel',updated_at=? "
-                "WHERE id=? AND sender_open_id=? AND status='queued' AND message_id LIKE 'agent:%'",
-                (int(time.time()), task_id, sender),
-            )
-            return cursor.rowcount == 1
+    def running_cancel_requests(self):
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT t.id,t.sender_open_id FROM tasks t JOIN task_cancel_requests c ON c.task_id=t.id "
+                "WHERE t.status='running' ORDER BY t.id LIMIT 64")]
+
 
 class RateLimiter:
     def __init__(self, count: int, window_sec: int) -> None:
@@ -2078,25 +2083,27 @@ class FeishuTransport:
         message_type: str,
         payload: Mapping[str, Any],
         reply_to_message_id: str = "",
-    ) -> None:
+        *, reply_uuid: str = "",
+    ) -> Any:
         content = json.dumps(dict(payload), ensure_ascii=False)
         if reply_to_message_id:
+            body = self.ReplyMessageRequestBody.builder().msg_type(message_type).content(content).reply_in_thread(True)
+            if reply_uuid:
+                body = body.uuid(reply_uuid)
             request = (
                 self.ReplyMessageRequest.builder()
                 .message_id(reply_to_message_id)
                 .request_body(
-                    self.ReplyMessageRequestBody.builder()
-                    .msg_type(message_type)
-                    .content(content)
-                    .reply_in_thread(True)
-                    .build()
+                    body.build()
                 )
                 .build()
             )
             response = self.client.im.v1.message.reply(request)
             if not response.success():
                 raise FeishuCodexError(f"飞书线程回复失败: code={response.code}, request_id={response.get_log_id()}")
-            return
+            return getattr(response,"data",None)
+        if reply_uuid:
+            raise FeishuCodexError("持久结果仅允许回复精确原消息")
         request = (
             self.CreateMessageRequest.builder()
             .receive_id_type("chat_id")
@@ -2122,6 +2129,20 @@ class FeishuTransport:
             # SDK/network exceptions may happen after a remote side effect.
             # Normalize the boundary without leaking exception payloads or retrying.
             raise FeishuCodexError(f"飞书消息发送结果未知: {type(exc).__name__}") from None
+
+    def send_result_chunk(self, chat_id, text, message_id, reply_uuid):
+        import uuid
+        if (not isinstance(message_id,str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,128}",message_id)
+                or chat_id!=self.config.target_chat_id
+                or not isinstance(reply_uuid,str) or str(uuid.UUID(reply_uuid))!=reply_uuid):
+            raise FeishuCodexError("持久结果发送身份无效")
+        data = self._send_message(chat_id,"text",{"text":text},message_id,reply_uuid=reply_uuid)
+        # Do not equate a transport-level return with a verified destination.
+        result_id=getattr(data,"message_id",None)
+        if (getattr(data,"chat_id",None)!=chat_id or not isinstance(result_id,str)
+                or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,128}",result_id)):
+            raise FeishuCodexError("未取得精确飞书消息回执")
+        return result_id
 
     def open_resource(self, message_id, attachment):
         from .feishu_engineering_agent.attachments import open_message_resource
@@ -2241,6 +2262,8 @@ class FeishuCodexBot:
         self._native_control_slots = threading.BoundedSemaphore(2)
         self._native_limiter = RateLimiter(max(20,config.rate_limit_count),config.rate_limit_window_sec)
         self._attachments = None
+        from .feishu_engineering_agent.outbox import ResultOutbox
+        self._result_outbox = ResultOutbox(config,store,transport)
         self._attachment_slots = threading.BoundedSemaphore(1)
         if config.engineering_enabled:
             from .feishu_engineering_agent.service import LinkContextService
@@ -2378,10 +2401,20 @@ class FeishuCodexBot:
             if not self._schedule(job):
                 break
 
+    def _apply_pending_cancellations(self):
+        # Both the local MCP and Feishu use the same durable stop intent.
+        # Never match an unrelated process or clear the request on transport failure.
+        for row in self.store.running_cancel_requests():
+            self.runner.cancel_task(row['id'],row['sender_open_id'])
+
     def _poll_pending(self) -> None:
         next_cleanup = time.monotonic()
         while True:
             time.sleep(1)
+            try:
+                self._apply_pending_cancellations()
+            except (OSError,sqlite3.Error,FeishuCodexError):
+                print('[WARN] pending_cancel_poll_unavailable',flush=True)
             self.refill_pending()
             if time.monotonic() >= next_cleanup:
                 next_cleanup = time.monotonic() + 600
@@ -2395,8 +2428,25 @@ class FeishuCodexBot:
                         self._attachments.cleanup()
                         from .feishu_engineering_agent.artifacts import cleanup_stages
                         cleanup_stages(self.config,self.store)
+                    if self._result_outbox is not None:
+                        self._result_outbox.cleanup()
                 except (OSError, sqlite3.Error, ValueError):
                     print("[WARN] private_input_expiry_failed", flush=True)
+
+    def _dispatch_results(self) -> None:
+        # A network wait cannot hold the model worker, ingress or cancel path.
+        while True:
+            try:
+                self._result_outbox.dispatch_once()
+            except (OSError,sqlite3.Error,ValueError,FeishuCodexError):
+                print("[WARN] result_outbox_receipt_unavailable",flush=True)
+                try:
+                    # This is the sole dispatcher; a claimed row after an
+                    # unavailable local commit is no longer in flight here.
+                    self._result_outbox.recover()
+                except (OSError,sqlite3.Error,ValueError):
+                    pass
+            time.sleep(1)
 
     def _send_safe(self, chat_id: str, text: str, message_id: str = "") -> None:
         if message_id.startswith("agent:"):
@@ -2801,13 +2851,11 @@ class FeishuCodexBot:
                                     item["id"]+" "+item["name"]+" "+str(item["size"])+"B" for item in records)
                         except Exception:
                             artifact_note = "\n产物未通过完整性/敏感内容/配额检查或登记失败；未自动外发，不重跑研发。"
-                    output = self.store.complete_with_output(job.task_id, result.text)
-                    try:
-                        self._send_chunks(job.chat_id, output+artifact_note, job.message_id)
-                    except Exception:
-                        # Completion and its output are already durable. A
-                        # notification failure cannot invalidate that receipt.
-                        print(f"[WARN] result_delivery_unknown task={job.task_id}", flush=True)
+                    # Completion and original-topic reply intent commit together.
+                    # Local MCP remains private; network delivery runs elsewhere.
+                    self.store.complete_with_output(job.task_id,result.text,
+                        notification_config=self.config if remote is not None else None,
+                        artifact_note=artifact_note)
                     print(f"[PASS] completed task={job.task_id} repo={job.repository}", flush=True)
             except TaskCanceled:
                 self._record_task_failure(job, "canceled", "TaskCanceled")
@@ -2848,6 +2896,9 @@ class FeishuCodexBot:
         self.recover_pending()
         if self._attachments is not None:
             self._attachments.cleanup(startup=True)
+        self._result_outbox.recover()
+        if self.config.engineering_enabled:
+            threading.Thread(target=self._dispatch_results,name="feishu-result-delivery",daemon=True).start()
         for index in range(self.config.worker_count):
             threading.Thread(target=self.worker, name=f"feishu-codex-worker-{index + 1}", daemon=True).start()
         threading.Thread(target=self._poll_pending, name="feishu-codex-pending", daemon=True).start()

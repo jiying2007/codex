@@ -94,17 +94,17 @@ class AgentTaskIntake:
             raise FeishuCodexError("任务不存在或不属于本机 Agent 用户")
         return detail
 
-    def cancel_queued_task(self, task_id: int) -> dict[str, Any]:
+    def cancel_task(self, task_id: int) -> dict[str, Any]:
         self.get_task(task_id)
-        canceled = self.store.cancel_agent_queued(task_id, self.sender)
-        if canceled:
+        outcome=self.store.request_agent_cancel(task_id,self.sender,local_only=True)
+        if outcome=="canceled":
             try:
                 self.spool.discard(task_id)
             except OSError:
                 raise FeishuCodexError("任务已取消，但私有输入清理失败，需人工核验") from None
-        result = self.get_task(task_id)
-        result["queued_cancelled"] = canceled
-        result["running_cancel_requires_operator"] = result["status"] == "running"
+        result=self.get_task(task_id)
+        result["cancel_requested"]=outcome=="requested"
+        result["execution_effect_reverted"]=False
         return result
 
 
@@ -135,8 +135,8 @@ TOOLS = [
         },
     },
     {
-        "name": "cancel_queued_task",
-        "description": "Cancel a queued task. This cannot cancel running Codex or unknown external effects.",
+        "name": "cancel_task",
+        "description": "Request exact cancellation of a local task. Running cancellation is durable and asynchronous; does not undo effects.",
         "inputSchema": {
             "type": "object",
             "properties": {"task_id": {"type": "integer", "minimum": 1}},
@@ -171,7 +171,7 @@ def handle_request(request: Any, intake: AgentTaskIntake) -> Optional[dict[str, 
         try:
             known = {
                 "submit_task": {"repo", "mode", "task", "idempotency_key"},
-                "get_task": {"task_id"}, "cancel_queued_task": {"task_id"},
+                "get_task": {"task_id"}, "cancel_task": {"task_id"},
             }
             if not isinstance(args, dict) or name not in known or set(args) != known[name]:
                 raise FeishuCodexError("工具名称或参数不符合最小受控接口")
@@ -180,7 +180,7 @@ def handle_request(request: Any, intake: AgentTaskIntake) -> Optional[dict[str, 
             elif name == "get_task":
                 value = intake.get_task(**args)
             else:
-                value = intake.cancel_queued_task(**args)
+                value = intake.cancel_task(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
         except (FeishuCodexError, OSError, ValueError, sqlite3.DatabaseError) as exc:
             note = str(exc)[:180] if isinstance(exc, FeishuCodexError) else "本机任务状态不可用"
