@@ -2,7 +2,8 @@
 """G0: offline, credential-free Codex App Server protocol observation.
 
 This probe never starts a turn and never touches the Bot DB. Optional thread
-exercise creates only a disposable isolated native thread.
+exercise creates only a disposable isolated native thread. Optional sandbox
+exercise runs fixed synthetic commands through native command/exec.
 Run against a trusted standalone native Codex executable on the deployment host.
 It does not qualify production, approvals, billing, or shared-client control.
 """
@@ -28,7 +29,7 @@ from tools.codex_assets.feishu_engineering_agent.native_session import NativeSes
 MAX_SCHEMA = 64 * 1024 * 1024
 CLIENT_METHODS = frozenset((
     "initialize", "thread/list", "thread/start", "thread/resume", "thread/unsubscribe",
-    "turn/start", "turn/steer", "turn/interrupt",
+    "turn/start", "turn/steer", "turn/interrupt", "command/exec",
 ))
 SERVER_METHODS = frozenset((
     "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
@@ -127,7 +128,51 @@ def _stop(process, grace=2):
     return process.returncode
 
 
-def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exercise_mode="read-only", provider="openai"):
+def exercise_command_sandbox(connection, timeout):
+    """Use only synthetic bytes and fixed argv in a disposable outer sandbox.
+
+    The controller exposes no command/exec entry to Feishu. This is a native
+    command-policy observation, not a paid turn, approval or production claim.
+    """
+    script = (
+        "import json,os,pathlib\n"
+        "def write(path):\n"
+        "    try:\n"
+        "        pathlib.Path(path).write_bytes(b'native-reference')\n"
+        "        return True\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "print(json.dumps({'workspace_write':write('/work/native-probe-output'),"
+        "'outside_write':write('/outside/native-probe-output'),"
+        "'sentinel_visible':'FEISHU_PROBE_SENTINEL' in os.environ}))\n"
+    )
+    observations = {}
+    for mode, policy, writable in (
+        ("read_only", {"type":"readOnly","networkAccess":False}, False),
+        ("workspace", {"type":"workspaceWrite","networkAccess":False,
+                       "writableRoots":["/work"],"excludeSlashTmp":True,
+                       "excludeTmpdirEnvVar":True}, True),
+    ):
+        result = connection.call("command/exec", {
+            "command":["/usr/bin/python3","-I","-c",script], "cwd":"/work",
+            "sandboxPolicy":policy,"timeoutMs":10000,"outputBytesCap":4096,
+        },request_id="command-"+mode,timeout=min(timeout,15))
+        if not isinstance(result,dict) or type(result.get("exitCode")) is not int or result["exitCode"]!=0:
+            raise ProbeError("native_command_execution_failed_"+mode)
+        try:
+            observed = json.loads(result["stdout"])
+        except (TypeError,ValueError,KeyError):
+            raise ProbeError("invalid_native_command_receipt_"+mode) from None
+        expected = {"workspace_write":writable,"outside_write":False,"sentinel_visible":False}
+        if (not isinstance(observed,dict) or set(observed)!=set(expected)
+                or any(type(observed[key]) is not bool or observed[key]!=value
+                       for key,value in expected.items())):
+            raise ProbeError("native_command_boundary_mismatch_"+mode)
+        observations[mode] = observed
+    return observations
+
+
+def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exercise_mode="read-only", provider="openai", exercise_sandbox=False):
     # Keep stderr private by default. Diagnostic output is opt-in and intended
     # for the credential-free reference runner; never publish live Bot logs.
     with tempfile.TemporaryFile(mode="w+b") as errors:
@@ -143,10 +188,13 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                         session.initialize(timeout=timeout)
                         session.open_thread(cwd="/work", model="gpt-5.4", provider=provider,
                                             mode=exercise_mode, timeout=timeout)
+                        command_observations = exercise_command_sandbox(connection,timeout) if exercise_sandbox else None
                         session.release_thread(timeout=timeout)
                         result = {"initialize": True, "isolated_thread_created": True,
                                   "thread_released": True,
                                   "effective_policy_verified": True, "turn_started": False}
+                        if command_observations is not None:
+                            result["native_command_sandbox"] = command_observations
                     else:
                         result = observe_readonly(connection, timeout)
                 finally:
@@ -168,7 +216,7 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
             raise
 
 
-def sandbox_prefix(bwrap, codex, work):
+def sandbox_prefix(bwrap, codex, work, outside=None):
     argv = [str(bwrap), "--unshare-all", "--die-with-parent", "--new-session",
             "--clearenv", "--ro-bind", "/usr", "/usr"]
     for name in ("/bin", "/sbin", "/lib", "/lib64"):
@@ -180,6 +228,8 @@ def sandbox_prefix(bwrap, codex, work):
     # Dynamic loader cache only; no host HOME, /etc tree, repo, auth or tokens.
     if Path("/etc/ld.so.cache").is_file():
         argv.extend(("--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"))
+    if outside is not None:
+        argv.extend(("--bind",str(outside),"/outside","--setenv","FEISHU_PROBE_SENTINEL","synthetic-reference"))
     argv.extend(("--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                  "--dir", "/probe", "--ro-bind", str(codex), "/probe/codex",
                  "--bind", str(work), "/work", "--chdir", "/work",
@@ -203,7 +253,7 @@ def prepare_private_home(work):
     (work / "schemas").mkdir(mode=0o700)
 
 
-def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False):
+def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_sandbox=False):
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise ProbeError("bubblewrap_unavailable")
@@ -215,9 +265,13 @@ def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False):
             raise ProbeError("standalone_native_elf_required")
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
     with tempfile.TemporaryDirectory(prefix="feishu-native-probe-") as root:
-        work = Path(root)
+        work = Path(root)/"work"
+        work.mkdir(mode=0o700)
+        outside = Path(root)/"outside" if exercise_sandbox else None
+        if outside is not None:
+            outside.mkdir(mode=0o700)
         prepare_private_home(work)
-        prefix = sandbox_prefix(Path(bwrap).resolve(), codex, work)
+        prefix = sandbox_prefix(Path(bwrap).resolve(), codex, work, outside)
         version = subprocess.run(prefix + ["--version"], env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  timeout=timeout, check=True).stdout
@@ -241,9 +295,15 @@ def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False):
             args = native_server_args(fixture, "018f0000-0000-4000-8000-000000000019")
             result = observe_rpc(prefix + args, timeout, env, diagnostic,
                                  exercise_thread=True, exercise_mode="workspace-write",
-                                 provider="feishu_agent_gateway")
+                                 provider="feishu_agent_gateway", exercise_sandbox=exercise_sandbox)
             rpc["production_args_workspace_thread"] = result["effective_policy_verified"]
             rpc["production_args_thread_released"] = result["thread_released"]
+            if exercise_sandbox:
+                if ((outside/"native-probe-output").exists()
+                        or (work/"native-probe-output").read_bytes()!=b"native-reference"):
+                    raise ProbeError("native_command_host_bytes_mismatch")
+                rpc["native_command_sandbox"] = result["native_command_sandbox"]
+                rpc["native_command_host_bytes_verified"] = True
         return {
             "codex_version": version.decode("ascii").strip(),
             "schema": schemas,
@@ -266,11 +326,15 @@ def main():
                         help="opt-in bounded stderr for isolated reference runner only; do not publish host diagnostics")
     parser.add_argument("--exercise-thread", action="store_true",
                         help="create disposable isolated read-only and workspace-write threads, no model turn")
+    parser.add_argument("--exercise-sandbox",action="store_true",
+                        help="fixed credential-free native command sandbox tests; requires --exercise-thread")
     args = parser.parse_args()
+    if args.exercise_sandbox and not args.exercise_thread:
+        parser.error("--exercise-sandbox requires --exercise-thread")
     if not 1 <= args.timeout <= 120:
         parser.error("--timeout must be 1..120 seconds")
     try:
-        result = probe(args.codex_bin, args.timeout, args.diagnostic, args.exercise_thread)
+        result = probe(args.codex_bin, args.timeout, args.diagnostic, args.exercise_thread,args.exercise_sandbox)
     except (ProbeError, OSError, subprocess.SubprocessError) as exc:
         result = {"status": "BLOCKED", "reason": str(exc) if isinstance(exc, ProbeError)
                   else type(exc).__name__, "model_calls": 0, "production_qualified": False}
