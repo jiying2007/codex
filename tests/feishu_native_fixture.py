@@ -92,6 +92,14 @@ if case == "question":
     result=read()
     assert result == {"id":17,"result":{"answers":{"route":{"answers":["A"]}}}}
     event("serverRequest/resolved",threadId=tid,requestId=17)
+if case == "permission":
+    path=expected_cwd+"/permission.log"
+    entry={"path":{"type":"path","path":path},"access":"read"}
+    emit({"id":17,"method":"item/permissions/requestApproval",
+          "params":{"threadId":tid,"turnId":turn,"cwd":expected_cwd,
+                    "permissions":{"fileSystem":{"entries":[entry],"read":[path]},"network":None}}})
+    assert read()=={"id":17,"result":{"permissions":{"fileSystem":{"entries":[entry]}},"scope":"turn"}}
+    event("serverRequest/resolved",threadId=tid,requestId=17)
 event("item/completed",threadId=tid,turnId=turn,item={"type":"agentMessage","text":answer,"phase":"final_answer"})
 event("turn/completed",threadId=tid,turn={"id":turn,"status":"completed","items":[],"error":None})
 req=read()
