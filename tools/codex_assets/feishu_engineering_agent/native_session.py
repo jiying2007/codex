@@ -36,6 +36,11 @@ def native_server_args(config, accounting_id=None):
     return args + [
         "-c", 'approval_policy="on-request"',
         "-c", 'sandbox_workspace_write.network_access=false',
+        # Default-mode user input must be an explicitly available native
+        # tool. Autonomous Goal continuation is not admitted by this
+        # single-turn accounting controller until separately qualified.
+        "-c", 'features.default_mode_request_user_input=true',
+        "-c", 'features.goals=false',
         # include_only is a filter, not an environment source. The native
         # Linux sandbox launcher needs a real PATH to find system Bubblewrap.
         # Do not inherit the server's dedicated provider credential.
