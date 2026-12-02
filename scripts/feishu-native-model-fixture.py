@@ -60,6 +60,8 @@ def sse_output(stage, request_number):
                 "goal":GOAL_OUTPUT if request_number==3 else "Reference goal made measurable progress."}[stage]
         item={"type":"message","role":"assistant","id":"msg_"+stage+"_"+str(request_number),
               "content":[{"type":"output_text","text":output}]}
+        if stage=="goal":
+            item["phase"]="final_answer"
     events = [
         {"type":"response.created","response":{"id":response_id}},
         {"type":"response.output_item.done","item":item},
