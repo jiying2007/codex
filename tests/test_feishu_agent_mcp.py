@@ -164,6 +164,27 @@ class FeishuAgentMCPTests(unittest.TestCase):
                 self.assertEqual("unknown",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=?",
                                                       (candidate.task_id,)).fetchone()[0])
 
+    def test_local_native_receipts_are_invalidated_with_task_on_restart(self):
+        intake,job = self.queued_job()
+        self.assertFalse(intake.config.engineering_enabled)
+        self.assertTrue(intake.store.claim_queued(job.task_id))
+        with intake.store._connect() as db:
+            db.execute("INSERT INTO engineering_native_turns(task_id,generation,thread_id,turn_id,accounting_id,status) VALUES (?,?,?,?,?,'intent')",
+                       (job.task_id,"g",NATIVE_THREAD,"turn","accounting"))
+            for i,status in enumerate(("pending","submitting","submitted","resolved")):
+                db.execute("INSERT INTO engineering_native_interactions "
+                           "(interaction_id,task_id,generation,native_id,method,thread_id,turn_id,params_sha256,expires_at,status) "
+                           "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (str(i),job.task_id,"g",str(i),"fixture",NATIVE_THREAD,"turn","a"*64,1,status))
+        bot = feishu_codex_bot.FeishuCodexBot(intake.config,mock.Mock(),mock.Mock(),intake.store)
+        bot.recover_pending()
+        self.assertEqual("unknown",intake.store.task_status(job.task_id))
+        with intake.store._connect() as db:
+            self.assertEqual("unknown",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=?",(job.task_id,)).fetchone()[0])
+            self.assertEqual(["invalidated","unknown","unknown","resolved"],[row[0] for row in db.execute(
+                "SELECT status FROM engineering_native_interactions ORDER BY interaction_id")])
+        self.assertTrue(bot.jobs.empty())
+
     def test_native_app_server_uses_exact_accounting_and_terminal_receipts(self) -> None:
         intake = self.intake()
         intake.submit_task("codex", "explain", "只读分析", "native-fixture-001")

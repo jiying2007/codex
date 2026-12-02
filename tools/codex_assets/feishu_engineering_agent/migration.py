@@ -43,11 +43,16 @@ def _validate_path_parents(path: pathlib.Path) -> None:
             raise MigrationRejected("private path parent must not be group/world writable")
 
 
-def _private_file(file_path: pathlib.Path) -> None:
+def _private_file(file_path: pathlib.Path, *, optional: bool = False) -> None:
     _validate_path_parents(file_path)
     try:
         info = file_path.lstat()
     except FileNotFoundError:
+        # SQLite may remove a WAL/SHM sidecar when the last connection
+        # closes. Only such optional sidecars may be absent. A main DB,
+        # policy, spool or attachment must still exist.
+        if optional:
+            return
         raise MigrationRejected("required private source file is missing") from None
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077):
@@ -70,8 +75,9 @@ def _private_database(path: pathlib.Path) -> None:
     _private_file(path)
     for suffix in ("-wal", "-shm"):
         sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists() or sidecar.is_symlink():
-            _private_file(sidecar)
+        # Inspect once using lstat rather than exists() followed by lstat().
+        # A dangling symlink or nonprivate existing sidecar is rejected.
+        _private_file(sidecar, optional=True)
 
 
 def _database_present(path: pathlib.Path) -> bool:

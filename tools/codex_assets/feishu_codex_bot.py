@@ -859,6 +859,8 @@ class StateStore:
                     ON tasks(sender_open_id, status, updated_at);
                 """
             )
+            from .feishu_engineering_agent.native_interactions import ensure_native_schema
+            ensure_native_schema(connection)
 
     def record_result(self, task_id: int, branch_name: str, commit_hash: str, worktree_path: pathlib.Path) -> None:
         with self._connect() as connection:
@@ -911,6 +913,10 @@ class StateStore:
                 "updated_at=? WHERE status='running'",
                 (int(time.time()),),
             )
+            # The same restart transaction invalidates native request/turn
+            # receipts even when remote Feishu engineering is disabled.
+            from .feishu_engineering_agent.native_interactions import invalidate_native_state
+            invalidate_native_state(connection)
         return [dict(row) for row in rows]
 
     def mark_queued_unknown(self, task_id: int, reason: str) -> bool:
@@ -1892,16 +1898,22 @@ class CodexRunner:
                                          (job.task_id,)).fetchone()
                         if row is None or json.loads(row[0])["session_id"] != before["session_id"]:
                             return False
-                        db.execute("""CREATE TABLE IF NOT EXISTS engineering_native_turns (
-                            task_id INTEGER PRIMARY KEY REFERENCES tasks(id), generation TEXT NOT NULL,
-                            thread_id TEXT NOT NULL, turn_id TEXT NOT NULL DEFAULT '', accounting_id TEXT NOT NULL,
-                            status TEXT NOT NULL CHECK(status IN ('intent','completed','interrupted','failed','unknown')))""")
                         db.execute("INSERT INTO engineering_native_turns(task_id,generation,thread_id,accounting_id,status) VALUES (?,?,?,?,'intent')",
                                    (job.task_id,rpc.generation,binding.thread_id,before["session_id"]))
                     intent_written = True
                     return True
+                def record_started(thread_id, turn_id):
+                    # Only a matching native turn/started event establishes
+                    # the durable active turn. No model text can set identity.
+                    with state._connect() as db:
+                        if db.execute("UPDATE engineering_native_turns SET turn_id=? "
+                                      "WHERE task_id=? AND generation=? AND thread_id=? AND turn_id='' AND status='intent'",
+                                      (turn_id,job.task_id,rpc.generation,thread_id)).rowcount != 1:
+                            raise CodexOutcomeUnknown("原生启动回执持久化冲突")
+                    if attached:
+                        self.interactions.started(job.task_id,thread_id,turn_id)
                 receipt = session.run_turn(
-                    prompt, authorize=authorize,
+                    prompt, authorize=authorize, on_started=record_started,
                     on_request=(lambda token, params: self.interactions.register(job.task_id,token,params))
                                if attached else (lambda *_: False),
                     on_resolved=(lambda request_id: self.interactions.resolved(job.task_id,rpc.generation,request_id))
@@ -1941,10 +1953,10 @@ class CodexRunner:
                     or receipt.thread_id != binding.thread_id):
                 raise CodexOutcomeUnknown("原生回合或正常退出回执未核实，禁止自动重放")
             with state._connect() as db:
-                if db.execute("UPDATE engineering_native_turns SET turn_id=?,status=? "
-                              "WHERE task_id=? AND generation=? AND thread_id=? AND status='intent'",
-                              (receipt.turn_id,receipt.status,job.task_id,session.connection.generation,
-                               receipt.thread_id)).rowcount != 1:
+                if db.execute("UPDATE engineering_native_turns SET status=? "
+                              "WHERE task_id=? AND generation=? AND thread_id=? AND turn_id=? AND status='intent'",
+                              (receipt.status,job.task_id,session.connection.generation,
+                               receipt.thread_id,receipt.turn_id)).rowcount != 1:
                     raise CodexOutcomeUnknown("原生终态持久化冲突，禁止自动重放")
             with self._lock:
                 canceled = job.task_id in self._canceled
@@ -2015,17 +2027,27 @@ class CodexRunner:
                 return False
             self._canceled.add(task_id)
             session = self._native_sessions.get(task_id)
-        if session is not None:
+        def stop_process():
             try:
-                session.interrupt(authorize=lambda *_: True, timeout=5)
+                if process.poll() is None:
+                    process.terminate()
+                return True
+            except ProcessLookupError:
+                return False
+        if session is not None:
+            def request_interrupt():
+                try:
+                    session.interrupt(authorize=lambda *_: True, timeout=5)
+                except Exception:
+                    stop_process()
+            # The cancel intent is already durable. Never block the Feishu
+            # receive callback on an RPC that may need several seconds.
+            try:
+                threading.Thread(target=request_interrupt,name="native-interrupt",daemon=True).start()
                 return True
             except Exception:
-                pass
-        try:
-            process.terminate()
-            return True
-        except ProcessLookupError:
-            return False
+                return stop_process()
+        return stop_process()
 
 class FeishuTransport:
     def __init__(self, config: Union[BotConfig, ApplicationCredentials]) -> None:
@@ -2203,7 +2225,10 @@ class FeishuCodexBot:
         self.store = store
         self.manual_limiter = RateLimiter(config.rate_limit_count, config.rate_limit_window_sec)
         self.jobs: queue.Queue = queue.Queue(maxsize=config.queue_size)
-        self.repo_locks = {alias: threading.Lock() for alias in config.repositories}
+        # The dedicated gateway key/CODEX_HOME share one accounting boundary.
+        # Until request-level concurrent budget reservation is qualified, no
+        # two model tasks may run concurrently, even in different repositories.
+        self._execution_lock = threading.Lock()
         self.spool = TaskSpool(config.state_db.parent / "feishu-pending-jobs")
         self._scheduled: Set[int] = set()
         self._schedule_lock = threading.Lock()
@@ -2212,6 +2237,7 @@ class FeishuCodexBot:
         self._engineering_executor = None
         self._native_interactions = None
         self._native_control_slots = threading.BoundedSemaphore(2)
+        self._native_limiter = RateLimiter(max(20,config.rate_limit_count),config.rate_limit_window_sec)
         self._attachments = None
         self._attachment_slots = threading.BoundedSemaphore(1)
         if config.engineering_enabled:
@@ -2374,14 +2400,16 @@ class FeishuCodexBot:
         if message_id.startswith("agent:"):
             return
         try:
-            self.transport.send_text(chat_id, text, message_id)
+            from .feishu_engineering_agent.native_interactions import redact_native_text
+            self.transport.send_text(chat_id, redact_native_text(self.config,text), message_id)
         except FeishuCodexError:
             pass
 
     def _send_chunks(self, chat_id: str, text: str, message_id: str = "") -> None:
         if message_id.startswith("agent:"):
             return
-        for chunk in split_reply(text, self.config.reply_chunk_chars):
+        from .feishu_engineering_agent.native_interactions import redact_native_text
+        for chunk in split_reply(redact_native_text(self.config,text), self.config.reply_chunk_chars):
             self.transport.send_text(chat_id, chunk, message_id)
 
 
@@ -2547,6 +2575,8 @@ class FeishuCodexBot:
             body = inbound.text.strip()
             if body == "/pending":
                 reply = self._native_interactions.pending(inbound,topic,allowed)
+            elif body == "/sessions":
+                reply = self._native_interactions.sessions(inbound,allowed)
             elif body.startswith("/steer "):
                 match = re.fullmatch(r"/steer ([1-9][0-9]{0,11}) ([\s\S]+)", body)
                 if match is None:
@@ -2571,6 +2601,9 @@ class FeishuCodexBot:
     def _schedule_native_control(self, inbound, topic, allowed):
         if self._native_interactions is None:
             self._send_safe(inbound.chat,"原生交互未启用。",inbound.event_id)
+            return
+        if not self._native_limiter.allow(inbound.actor):
+            self._send_safe(inbound.chat,"原生控制操作过于频繁；未发送。",inbound.event_id)
             return
         if not self._native_control_slots.acquire(blocking=False):
             self._send_safe(inbound.chat,"原生控制通道繁忙；本次未发送。",inbound.event_id)
@@ -2620,7 +2653,7 @@ class FeishuCodexBot:
                 return
             self._schedule_attachment(inbound, topic, allowed, direct, attachment)
             return
-        if body.strip() == "/pending" or re.match(r"^/(?:approve|deny|answer|steer)(?:\s|$)",body.strip()):
+        if body.strip() in ("/pending","/sessions") or re.match(r"^/(?:approve|deny|answer|steer)(?:\s|$)",body.strip()):
             self._schedule_native_control(inbound,topic,allowed)
             return
         if body.strip() == "/files" or body.strip().startswith("/file "):
@@ -2657,7 +2690,7 @@ class FeishuCodexBot:
             "/repo <别名> 选择话题仓库；各仓保持独立会话与工作区\n"
             "/status 查看话题任务；/result 重取本话题结果；/cancel 精确取消当前仓库任务\n"
             "发送日志、文件或图片后，在同一话题下达研发要求；/files 查看附件，/file <ID> 在单聊重取附件。\n"
-            "/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
+            "/sessions 查看自己的研发会话；/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
             "检查交付 / 检查联合交付：只读核对精确提交、PR 和必需 CI\n"
             "/publish <40位提交SHA>：按仓库发布授权条件创建远端分支和草稿 PR\n"
             "交付反馈：生成可复制文本，不自动回写或关闭原工单\n"
@@ -2677,7 +2710,7 @@ class FeishuCodexBot:
                     self.store.mark_queued_unknown(job.task_id, "LegacyRemoteExecutionDisabled")
                     self._send_safe(job.chat_id, "旧远程任务入口已停止；未启动 Codex，请使用研发话题入口。", job.message_id)
                     continue
-                with self.repo_locks[job.repository]:
+                with self._execution_lock:
                     row = self.store.queued_task(job.task_id)
                     if row is None:
                         continue
@@ -2772,8 +2805,6 @@ class FeishuCodexBot:
 
     def start(self) -> None:
         self.recover_pending()
-        if self._native_interactions is not None:
-            self._native_interactions.recover()
         if self._attachments is not None:
             self._attachments.cleanup(startup=True)
         for index in range(self.config.worker_count):

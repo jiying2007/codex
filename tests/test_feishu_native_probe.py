@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "feishu-native-probe.py"
 SPEC = importlib.util.spec_from_file_location("feishu_native_probe", SCRIPT)
@@ -113,6 +114,35 @@ class NativeProbeTests(unittest.TestCase):
                 self.assertTrue(path.is_dir())
                 self.assertEqual(path.stat().st_mode & 0o777, 0o700)
             self.assertTrue((work / "schemas").is_dir())
+
+    def test_native_command_probe_requires_exact_boolean_policy_receipts(self):
+        connection = mock.Mock()
+        def reply(method,params,**kwargs):
+            self.assertEqual("command/exec",method)
+            self.assertEqual(["/usr/bin/python3","-I","-c"],params["command"][:3])
+            self.assertEqual("/work",params["cwd"])
+            self.assertFalse(params["sandboxPolicy"]["networkAccess"])
+            return {"exitCode":0,"stderr":"","stdout":json.dumps({
+                "workspace_write":params["sandboxPolicy"]["type"]=="workspaceWrite",
+                "outside_write":False,"sentinel_visible":False,
+                "input_read":True,"input_write":False,
+                "artifact_write":params["sandboxPolicy"]["type"]=="workspaceWrite"})}
+        connection.call.side_effect = reply
+        result = probe.exercise_command_sandbox(connection,5)
+        self.assertFalse(result["read_only"]["workspace_write"])
+        self.assertTrue(result["workspace"]["workspace_write"])
+        self.assertFalse(result["read_only"]["artifact_write"])
+        self.assertTrue(result["workspace"]["artifact_write"])
+        self.assertTrue(result["workspace"]["input_read"])
+        self.assertFalse(result["workspace"]["input_write"])
+        self.assertEqual(2,connection.call.call_count)
+        for bad in ({"exitCode":1,"stdout":""},
+                    {"exitCode":0,"stdout":'{"workspace_write":false,"outside_write":true,"sentinel_visible":false}'},
+                    {"exitCode":0,"stdout":'{"workspace_write":0,"outside_write":false,"sentinel_visible":false}'}):
+            connection.call.side_effect = None
+            connection.call.return_value = bad
+            with self.assertRaises(probe.ProbeError):
+                probe.exercise_command_sandbox(connection,5)
 
     def test_sandbox_positive_mounts(self):
         argv = probe.sandbox_prefix(Path("/usr/bin/bwrap"), Path("/home/private/codex"),

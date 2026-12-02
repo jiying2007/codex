@@ -29,6 +29,14 @@ if case == "interleaved":
     emit({"method": "serverRequest/resolved",
           "params": {"threadId": "thread-A", "requestId": call["id"]}})
     emit({"id": call["id"], "result": {"turn": {"id": "turn-A"}}})
+elif case == "stream":
+    for i in range(600):
+        emit({"method":"item/agentMessage/delta","params":{"threadId":"thread-A","turnId":"turn-A","delta":"x"}})
+    emit({"id":19,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-A","turnId":"turn-A"}})
+    assert read()=={"id":19,"result":{"decision":"decline"}}
+    emit({"method":"serverRequest/resolved","params":{"threadId":"thread-A","requestId":19}})
+elif case == "malformed_delta":
+    emit({"method":"item/agentMessage/delta","params":[]})
 elif case == "pending":
     emit({"id": 18, "method": "item/commandExecution/requestApproval",
           "params": {"threadId": "thread-A", "turnId": "turn-A"}})
@@ -101,6 +109,18 @@ class NativeRpcTests(unittest.TestCase):
             self.assertEqual(rpc.next_event(timeout=3).frame["method"], "serverRequest/resolved")
             with self.assertRaisesRegex(RpcFault, "stale_server_request"):
                 rpc.respond(token, {"decision": "accept"}, timeout=1)
+
+    def test_stream_flood_does_not_displace_native_request(self):
+        with fixture("stream") as rpc:
+            event = rpc.next_event(timeout=3)
+            self.assertEqual(19,event.request.request_id)
+            rpc.respond(event.request,{"decision":"decline"},timeout=2)
+            self.assertEqual("serverRequest/resolved",rpc.next_event(timeout=3).frame["method"])
+
+    def test_malformed_known_delta_is_not_silently_accepted(self):
+        with fixture("malformed_delta") as rpc:
+            with self.assertRaisesRegex(RpcFault,"invalid_stream_notification"):
+                rpc.next_event(timeout=3)
 
     def test_native_resolved_invalidates_token_before_reply(self):
         with fixture("resolved") as rpc:

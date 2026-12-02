@@ -686,8 +686,19 @@ class FeishuCodexBotTest(unittest.TestCase):
                         future.result()
                     time.sleep(.02)
                 self.assertTrue(identity)
+                with store._connect() as db:
+                    active = db.execute("SELECT thread_id,turn_id,status FROM engineering_native_turns WHERE task_id=?",(task_id,)).fetchone()
+                    self.assertEqual("intent",active["status"])
+                    self.assertEqual("018f0000-0000-7000-8000-000000000012",active["turn_id"])
+                observer = InboundEvent("feishu_message","tenant",cfg.target_chat_id,"ou_owner","om_sessions","/sessions")
+                listing = bot._native_interactions.sessions(observer,frozenset({"codex"}))
+                self.assertIn("#"+str(task_id),listing)
+                self.assertIn("待确认=1",listing)
+                self.assertIn("root:om_native_task",listing)
                 wrong = InboundEvent("feishu_message","tenant",cfg.target_chat_id,
                                      "ou_other","om_wrong",'/answer '+identity+' {"route":"A"}')
+                self.assertNotIn("#"+str(task_id),bot._native_interactions.sessions(wrong,frozenset({"codex"})))
+                self.assertNotIn("#"+str(task_id),bot._native_interactions.sessions(observer,frozenset({"other"})))
                 with self.assertRaises(IntakeRejected):
                     bot._native_interactions.respond(wrong,"root:om_native_task",frozenset({"codex"}),
                                                      identity,"answer",'{"route":"A"}')
@@ -777,6 +788,57 @@ class FeishuCodexBotTest(unittest.TestCase):
             publish_artifacts(cfg,store,task_id,binding,"fixture report")
         with store._connect() as db:
             self.assertEqual(0,db.execute("SELECT COUNT(*) FROM engineering_task_artifacts").fetchone()[0])
+
+    def test_shared_accounting_identity_serializes_workers_across_repositories(self):
+        import threading
+        other_home = tempfile.TemporaryDirectory(prefix="feishu-other-repo-")
+        self.addCleanup(other_home.cleanup)
+        other = pathlib.Path(other_home.name)
+        (other/".git").mkdir()
+        self.policy["repositories"]["other"] = {"path":str(other),"allowed_modes":["review"],"allowed_open_ids":[]}
+        cfg = self.agent_config()
+        intake = AgentTaskIntake(cfg)
+        jobs = []
+        entered = threading.Event()
+        release = threading.Event()
+        runner = mock.Mock()
+        def run_once(job, context):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("fixture wait timeout")
+            return feishu_codex_bot.ExecutionResult("done")
+        runner.run.side_effect = run_once
+        transport = mock.Mock()
+        transport.resolve_sources.return_value = ""
+        bot = feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,intake.store)
+        for repo,key in (("codex","serial-fixture-001"),("other","serial-fixture-002")):
+            record = intake.submit_task(repo,"review","检查测试",key)
+            jobs.append(bot._decode_job(intake.spool.get(record["id"]),intake.store.queued_task(record["id"])))
+        with mock.patch.object(bot.jobs,"get",side_effect=jobs+[SystemExit,SystemExit]), mock.patch.object(bot.jobs,"task_done"):
+            threads = [threading.Thread(target=bot.worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(["queued","running"],sorted(intake.store.task_status(j.task_id) for j in jobs))
+                self.assertEqual(1,runner.run.call_count)
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(timeout=6)
+            self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(2,runner.run.call_count)
+        self.assertEqual(["completed","completed"],[intake.store.task_status(j.task_id) for j in jobs])
+
+    def test_outward_chunks_redact_configured_secret_before_splitting(self):
+        cfg = self.agent_config()
+        transport = mock.Mock()
+        store = feishu_codex_bot.StateStore(cfg.state_db)
+        bot = feishu_codex_bot.FeishuCodexBot(cfg,transport,mock.Mock(),store)
+        bot._send_chunks(cfg.target_chat_id,"x"*495+cfg.agent_openai_api_key+"tail","om_redact")
+        payload = "".join(call.args[1] for call in transport.send_text.call_args_list)
+        self.assertNotIn(cfg.agent_openai_api_key,payload)
+        self.assertIn("[redacted]",payload)
 
     def test_agent_intake_rejects_in_place_edit_before_execution(self) -> None:
         self.policy["repositories"]["codex"].update(
