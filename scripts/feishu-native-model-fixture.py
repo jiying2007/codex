@@ -45,12 +45,12 @@ def sse_output(stage, request_number):
     elif stage=="permission" and request_number<3:
         if request_number==1:
             name="request_permissions"
-            arguments={"permissions":{"file_system":{"write":["/work/permission-reference.log"]}},
-                       "reason":"Synthetic existing workspace file confirmation."}
+            arguments={"permissions":{"file_system":{"write":["/work/permission-output"]}},
+                       "reason":"Synthetic empty workspace subdirectory confirmation."}
             call_id="reference-file-permission"
         else:
             name="exec_command"
-            arguments={"cmd":"printf 'approved-reference' > /work/permission-reference.log; /usr/bin/cat /work/permission-reference.log",
+            arguments={"cmd":"printf 'approved-reference' > /work/permission-output/reference.log; /usr/bin/cat /work/permission-output/reference.log",
                        "workdir":"/work","yield_time_ms":5000}
             call_id="reference-file-command"
         item={"type":"function_call","call_id":call_id,"name":name,"arguments":json.dumps(arguments)}
@@ -191,7 +191,7 @@ def main():
                     elif number==2:
                         if not any(isinstance(item,dict) and item.get("type")=="function_call_output"
                                    and item.get("call_id")=="reference-file-permission"
-                                   and "permission-reference.log" in json.dumps(item)
+                                   and "permission-output" in json.dumps(item)
                                    and "write" in json.dumps(item)
                                    and "turn" in json.dumps(item)
                                    for item in items):
@@ -240,7 +240,7 @@ def main():
         expected.update(goal_tool_advertised=True,goal_completion_output=True)
     if stage=="permission":
         expected.update(permission_tool_advertised=True,scoped_grant_observed=True,file_command_observed=True)
-        if Path("/work/permission-reference.log").read_bytes()!=b"approved-reference":
+        if Path("/work/permission-output/reference.log").read_bytes()!=b"approved-reference":
             return 1
     if process.returncode or observation != expected:
         return 1
