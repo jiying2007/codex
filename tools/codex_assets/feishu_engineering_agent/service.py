@@ -170,6 +170,9 @@ class LinkContextService:
                 );
             """)
 
+            from .attachments import ensure_schema
+            ensure_schema(db)
+
     def exists(self, event: InboundEvent, topic: str) -> bool:
         with self.store._connect() as db:
             return db.execute(
@@ -232,6 +235,9 @@ class LinkContextService:
                 "SELECT context_id,repo FROM engineering_contexts WHERE tenant=? AND chat=? AND actor=? AND topic=?",
                 scope,
             ).fetchone()
+            if db.execute("SELECT 1 FROM engineering_attachments WHERE tenant=? AND chat=? AND actor=? AND message_id=?",
+                          (event.tenant,event.chat,event.actor,event.event_id)).fetchone():
+                raise EventConflict("attachment identity cannot be reused as text")
             if previous is not None:
                 if (ctx is None or previous["context_id"] != ctx["context_id"]
                         or previous["content_sha256"] != event.content_digest
