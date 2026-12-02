@@ -2262,15 +2262,14 @@ class FeishuCodexBot:
         self._native_control_slots = threading.BoundedSemaphore(2)
         self._native_limiter = RateLimiter(max(20,config.rate_limit_count),config.rate_limit_window_sec)
         self._attachments = None
-        self._result_outbox = None
+        from .feishu_engineering_agent.outbox import ResultOutbox
+        self._result_outbox = ResultOutbox(config,store,transport)
         self._attachment_slots = threading.BoundedSemaphore(1)
         if config.engineering_enabled:
             from .feishu_engineering_agent.service import LinkContextService
             self._link_service = LinkContextService(store)
             from .feishu_engineering_agent.attachments import AttachmentStore
             self._attachments = AttachmentStore(store)
-            from .feishu_engineering_agent.outbox import ResultOutbox
-            self._result_outbox = ResultOutbox(config,store,transport)
             from .feishu_engineering_agent.executor import EngineeringExecutor
             self._engineering_executor = EngineeringExecutor(config,store,self.spool,transport,runner)
             from .feishu_engineering_agent.native_interactions import NativeInteractions
@@ -2441,6 +2440,12 @@ class FeishuCodexBot:
                 self._result_outbox.dispatch_once()
             except (OSError,sqlite3.Error,ValueError,FeishuCodexError):
                 print("[WARN] result_outbox_receipt_unavailable",flush=True)
+                try:
+                    # This is the sole dispatcher; a claimed row after an
+                    # unavailable local commit is no longer in flight here.
+                    self._result_outbox.recover()
+                except (OSError,sqlite3.Error,ValueError):
+                    pass
             time.sleep(1)
 
     def _send_safe(self, chat_id: str, text: str, message_id: str = "") -> None:
@@ -2891,8 +2896,8 @@ class FeishuCodexBot:
         self.recover_pending()
         if self._attachments is not None:
             self._attachments.cleanup(startup=True)
-        if self._result_outbox is not None:
-            self._result_outbox.recover()
+        self._result_outbox.recover()
+        if self.config.engineering_enabled:
             threading.Thread(target=self._dispatch_results,name="feishu-result-delivery",daemon=True).start()
         for index in range(self.config.worker_count):
             threading.Thread(target=self.worker, name=f"feishu-codex-worker-{index + 1}", daemon=True).start()
