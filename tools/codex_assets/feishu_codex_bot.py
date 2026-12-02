@@ -1821,7 +1821,7 @@ class CodexRunner:
                 or repository.native_goal_gateway_evidence_sha256=="0"*64):
             raise FeishuCodexError("原生 Goal 未取得明确持久准入或预算发生变化")
         try:
-            codex_arguments=native_server_args(self.config,goal_token_budget=goal_budget)
+            codex_arguments=native_server_args(self.config,goal_token_budget=goal_budget,scoped_permissions=persistent_session)
         except BudgetError:
             raise FeishuCodexError("独立计费模型和预算未配置，禁止启动模型") from None
         from .feishu_engineering_agent.attachments import AttachmentStore, AttachmentError
@@ -1874,7 +1874,7 @@ class CodexRunner:
         if state.cancel_requested(job.task_id):
             raise TaskCanceled("任务在模型启动前已取消")
         before = self._observe_budget(job.task_id, "before")
-        codex_arguments = native_server_args(self.config, before["session_id"],goal_token_budget=goal_budget)
+        codex_arguments = native_server_args(self.config,before["session_id"],goal_token_budget=goal_budget,scoped_permissions=persistent_session)
         command = self._isolated_command(working_directory, codex_arguments,
             dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
         if state.cancel_requested(job.task_id):
@@ -2852,7 +2852,7 @@ class FeishuCodexBot:
             "发送日志、文件或图片后，在同一话题下达研发要求；/files 查看附件，/file <ID> 在单聊重取附件。\n"
             "/goal <具体目标> 在新话题启动已获仓库授权的有界原生持续研发（默认关闭）。\n"
             "/handoff <任务ID> 在原单聊话题授权一次性本机摘要交接。\n"
-            "/sessions 查看自己的研发会话；/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
+            "/sessions 查看自己的研发会话；/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/approve <ID> 仅确认既有工作区精确文件；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
             "检查交付 / 检查联合交付：只读核对精确提交、PR 和必需 CI\n"
             "/publish <40位提交SHA>：按仓库发布授权条件创建远端分支和草稿 PR\n"
             "交付反馈：生成可复制文本，不自动回写或关闭原工单\n"
