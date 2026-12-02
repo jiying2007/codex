@@ -2852,7 +2852,7 @@ class FeishuCodexBot:
             "发送日志、文件或图片后，在同一话题下达研发要求；/files 查看附件，/file <ID> 在单聊重取附件。\n"
             "/goal <具体目标> 在新话题启动已获仓库授权的有界原生持续研发（默认关闭）。\n"
             "/handoff <任务ID> 在原单聊话题授权一次性本机摘要交接。\n"
-            "/sessions 查看自己的研发会话；/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/approve <ID> 仅确认既有工作区精确文件；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
+            "/sessions 查看自己的研发会话；/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/approve <ID> 仅确认既有工作区普通文件读取/空子目录写入；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
             "检查交付 / 检查联合交付：只读核对精确提交、PR 和必需 CI\n"
             "/publish <40位提交SHA>：按仓库发布授权条件创建远端分支和草稿 PR\n"
             "交付反馈：生成可复制文本，不自动回写或关闭原工单\n"
