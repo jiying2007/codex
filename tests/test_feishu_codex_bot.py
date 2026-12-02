@@ -789,6 +789,47 @@ class FeishuCodexBotTest(unittest.TestCase):
         with store._connect() as db:
             self.assertEqual(0,db.execute("SELECT COUNT(*) FROM engineering_task_artifacts").fetchone()[0])
 
+    def test_shared_accounting_identity_serializes_workers_across_repositories(self):
+        import threading
+        other_home = tempfile.TemporaryDirectory(prefix="feishu-other-repo-")
+        self.addCleanup(other_home.cleanup)
+        other = pathlib.Path(other_home.name)
+        (other/".git").mkdir()
+        self.policy["repositories"]["other"] = {"path":str(other),"allowed_modes":["review"],"allowed_open_ids":[]}
+        cfg = self.agent_config()
+        intake = AgentTaskIntake(cfg)
+        jobs = []
+        entered = threading.Event()
+        release = threading.Event()
+        runner = mock.Mock()
+        def run_once(job, context):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("fixture wait timeout")
+            return feishu_codex_bot.ExecutionResult("done")
+        runner.run.side_effect = run_once
+        transport = mock.Mock()
+        transport.resolve_sources.return_value = ""
+        bot = feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,intake.store)
+        for repo,key in (("codex","serial-fixture-001"),("other","serial-fixture-002")):
+            record = intake.submit_task(repo,"review","检查测试",key)
+            jobs.append(bot._decode_job(intake.spool.get(record["id"]),intake.store.queued_task(record["id"])))
+        with mock.patch.object(bot.jobs,"get",side_effect=jobs+[SystemExit,SystemExit]), mock.patch.object(bot.jobs,"task_done"):
+            threads = [threading.Thread(target=bot.worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(["queued","running"],sorted(intake.store.task_status(j.task_id) for j in jobs))
+                self.assertEqual(1,runner.run.call_count)
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(timeout=6)
+            self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(2,runner.run.call_count)
+        self.assertEqual(["completed","completed"],[intake.store.task_status(j.task_id) for j in jobs])
+
     def test_outward_chunks_redact_configured_secret_before_splitting(self):
         cfg = self.agent_config()
         transport = mock.Mock()
