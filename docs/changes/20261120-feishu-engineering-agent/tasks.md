@@ -1,5 +1,35 @@
 # 终态实施任务
 
+## 2026-12-02 原生交互重构（当前实施基线）
+
+以 [design.md](design.md) 和 [requirements.md](requirements.md) 为目标；以下历史状态只证明旧 exec 候选，不继承为原生 App Server 的完成证据。
+
+| 阶段 | 实施目标 | 当前状态 |
+|---|---|---|
+| G0 | 版本化 schema、隔离握手和空 thread/list；真实主机审批/连接/沙箱/计费资格 | 探针和离线 fixture 已提交；真实主机 NOT_RUN，CI 待核验 |
+| G1 | 原生执行、审批、输入、steer、interrupt、单写权 | NOT_RUN |
+| G2 | 飞书双向文件与资料 | NOT_RUN |
+| G3 | Goal、费用、长任务、通知和恢复 | NOT_RUN；复用既有合格基础 |
+| G4 | 真实多仓交付与 Review/CI | NOT_RUN；复用既有 Git/CI 安全机制 |
+| G5 | CLI/TUI 交接、多主机、真实设备 | NOT_RUN |
+| G6 | 移除被替代 exec、真实迁移/部署与生产验收 | NOT_RUN |
+
+### G0 无模型现场探针
+
+在目标 Ubuntu 主机使用可信、明确的原生 ELF Codex 二进制（不是 npm 的 JavaScript 包装器；不要为探针改动现有安装）。
+
+~~~bash
+python3 -B scripts/feishu-native-probe.py --codex-bin /实际/原生/codex --timeout 30
+~~~
+
+只在临时 HOME/CODEX_HOME、无凭据且网络隔离的 Bubblewrap 内调用 --version、生成 schema、启动 stdio 握手并查询空 thread/list。没有 bwrap 或不支持隔离则失败关闭；不改服务、不读取真实会话、不调用 turn/start、不消耗共享额度。只输出版本、方法存在/缺失、schema SHA256 和布尔握手结果；输出不含私有路径、原始响应、secret。PASS 仅表示该探针通过，production_qualified 永远为 false。审批路由、交接、真实网关、服务安全、业务结果仍需现场独立验证。
+
+源代码及 CI 与真实主机证据分开。不能以 fixture 或单纯 schema 检测作为 G0 完成。旧部署不在本批自动停服或切换；不新增第二生产入口。
+
+---
+
+## 历史基线（2026-11-26 及以前）
+
 状态截至 2026-11-26。当前实施批次为 [PR #95](https://github.com/jiying2007/codex/pull/95)；源码、CI 和真实主机验收分别记录，精确候选及工作流回执见 [verification.md](verification.md)。
 
 | 阶段 | 已落代码 | 剩余验收 |

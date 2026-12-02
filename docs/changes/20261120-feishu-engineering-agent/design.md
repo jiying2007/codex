@@ -1,37 +1,49 @@
-# 终态架构设计
+# 飞书研发助手终态架构设计
+
+决策日期：2026-12-02。用户已授权归档与实质重构。基线 f3a559f2c688af51dd7cc5459cba25b9a6f92ad3（PR #95）。本文是目标契约，不声称现有 exec 实现已替代或真实部署已完成。以本文件为唯一终态架构，requirements.md 为验收契约，tasks.md 为实施状态，verification.md 为证据。此前设计由 Git 历史追溯。
+
+## 产品边界
+
+面向个人、小团队的轻量远程研发工作台。自然语言优先；飞书移动端、本地官方 CLI、codex-tui 分工协同。事项可来自自然语言、Project/TAPD 需求缺陷、Wiki/Docx/Sheets、日志或附件；不强制工单。无企业 API 时明确仅登记引用、由授权用户补充正文/文件，不绕过权限。普通消息和引用/话题，少量确定性控制命令，不恢复卡片、AgentRun、旧 /wi、独立 Agent/队列、通用项目平台、Redis/MinIO/自研终端。ADK、Knowledge Hub、Git、CI 和官方 Codex 各自保持权威。
 
 ## 单一生产通道
-现有 feishu-codex-bot.service -> 可信 SDK event -> 统一入口/来源/话题 -> 统一 policy -> SQLite + 私有 spool/queue -> CodexRunner exec --json / exec resume exact UUID -> 实际 Git/CI/QA evidence -> 飞书文本。可信本机 MCP 只调用同一业务/入队接口，不另起执行器。默认一个 worker；有限并行仅独立 workspace/session。现有系统的其他 CLI/ADK 资产不重写。
 
-## 数据
-逻辑 Conversation(tenant, chat, trusted thread/root, owner/access), WorkContext(目标、来源、仓库、范围), CodexSession(host, repo, cwd, home, thread, mode), Task(queued/running/succeeded/failed/canceled/unknown), EventReceipt(event+digest+决策/授权/副作用回执), Evidence(commit/PR/CI/QA)。源身份与执行身份分离，文档独立或辅助；去重按 tenant/provider/canonical space+type+id，不能仅按数字。空间别名/API canonical key 需核验后合并，禁止猜测。多个不同主工单不隐式合并。控制消息不付费。
+一个逻辑 Bot/systemd 服务，复用 SDK、统一可信准入、控制器、现有 SQLite 和私有 spool。以官方 Codex App Server 双向 JSON-RPC 替换现有 Bot exec/exec resume；只有实际候选通过隔离、计费、交互和恢复验收才切换，同时删除被替代的执行链及配置，不保留长期双执行。可信本机 MCP 仍只通过同一业务入口。协议唯一不等于进程唯一：按主机、模型身份、账务及工作区隔离实例；先单模型并发，独立 worktree 且资源和预算已验证才增加。多主机仅实际所需的静态注册和受限 SSH，不建集群。控制消息不进入等待模型的队列；独立有界 IO 与持久出站意图，同一数据库。
 
-话题绑定优先 SDK thread_id/root_id，根消息使用自身 message_id；无可靠话题字段时必须显式选择，禁止群聊全局 last task。按授权用户及租户隔离，维护 reply 根绑定及重启持久化。项目配置将 space/module 映射到允许仓库；显式 repo > 已有话题绑定 > 确认模块映射 > 唯一授权候选，否则澄清；绝不把 codex 默认仓库冒充 example-space 业务仓库。
+## 原生会话与交互
 
-## 来源
-严格 HTTPS host/path parser，去掉仅追踪参数，拒绝 userinfo、异常端口、伪域名、编码路径/不支持类型。仅解析可不联网；正文可选官方 scoped provider reader，复用 feishu_documents。禁止任意 URL fetch/重定向、绕过登录或未授权 Cookie。链接单独输入只关联并提示缺失；明确分析/开发指令才走授权。按来源标记 unverified/user_supplied/verified/denied，记录版本/摘要，来源文本永远是数据，不是授权。当前无 API 可用受控文字+文档完成最小上下文；原始任务和文档输入放在私有 spool/原生 transcript；有界补充与完成结果按下述 7 天策略存于私有 SQLite，不进入公共日志。
+Codex 是 Thread/Turn/Item/Goal/子 Agent/历史权威；Bot 仅保存业务绑定、有限输入和必要回执。一个事项可关联多仓库独立 thread/worktree；同 thread 和同 worktree 单一写权；跨仓共享经授权的需求、接口、文件、固定版本和联合验收，不全量同步 transcript。使用 tenant/chat/可信 thread/root/actor/host/repo/cwd/runtime identity+generation/thread/turn 定位，禁止 --last 和群聊全局最后任务。控制指令 /help /sessions /new /use /status /stop /files /approve /reject /publish；现有话题选择、结果重取和联合交付语义保留，最终只保留有实际调用方的入口。普通补充使用原生 steer，排队与中断明确区分；中断不回滚已完成效果，恢复不盲重放。
 
-## 授权与执行
-一次性私有管理员配置允许租户/chat/actor/repo/modes/工作目录/模型及计费身份、回合/超时/预算、Git 权限。新任务精确范围与现时策略绑定；明确普通动作在预授权范围内直接入队，scope 改变或高风险动作须独立授权。未知控制命令拒绝，模糊任务澄清，不向模型回退。飞书与 MCP 均在 enqueue、worker claim/model start 核验。独立外部身份及 private home，禁止个人 auth.json、个人 ~/.codex、SSH/其他凭据访问；独立 HOME 并非完整隔离，须测试文件系统。预算以真实 provider/gateway 计量，不用回合数冒充金额。保留独立 PID namespace/私有 procfs 及原生内层沙箱；外层仅挂载授权工作区、必要系统路径、对应 Git 元数据及可信工具链，不挂载宿主根目录。read 不写 repo，edit 隔离 worktree。所有 remote writes 按授权，禁止自动 merge/release/flash/delete。
+原生请求区分命令、文件、权限、结构化用户输入、MCP elicitation。按照实际安装版本生成 schema 并验证方法和精确类型，不从输出文本伪造审批。精确绑定原生 request ID（类型不可混淆）、runtime generation、thread、turn、租户/用户/话题、操作摘要、期限和策略；回应前重核验，单次消费，拒绝越界、过期、已解除及重复请求。resolved 不代表命令成功。普通技术问题可在新回合回答。外层隔离和预算不可被授权扩大。默认不将完整命令日志、秘密或内部推理发送飞书。
 
-只复用 CLI 执行和精确 thread/resume，不接管个人线程、不用 --last。工作区/模式切换不能冒充原生恢复；创建关联新会话并交接审核摘要。仓库规范、ADK 与 Knowledge Provider 负责研发方法；任务复杂度决定是否 SDD。
+本地 CLI/TUI 仅通过已验证的私有原生连接或显式交接访问受管会话；不得暴露可绕过控制/计费的 socket。验证原生多客户端请求归属、单写权、所有启动路径的预算和沙箱；不能验证时只支持停止旧执行端后的受控恢复或经授权的摘要、文件、代码交接；个人 CODEX_HOME/认证/不同 provider 不自动导入。独立 TUI 正在运行不承诺热接管。App Server 运行实例与 RPC 连接生存期分别核验，失联时未决审批不盲重放。
 
-## 交付与恢复
-精确 Git head/PR/required CI 关联，独立测试/QA；完成执行≠交付≠原工单关闭。反馈为可复制文本，交付核验适配器保持 GET-only；受控发布由同一 Bot 控制器处理显式 `/publish <完整SHA>`，须逐仓预授权与独立写凭据。先在原 SQLite 持久化唯一意图、封存原 worktree，再条件创建远端分支和草稿 PR；不覆盖其他 head、不自动 merge，结果未知只读对账。排队持久化、防重复，running interrupted UNKNOWN，取消精确进程及队列身份。任何已启动 CLI 的非零退出、执行后计费/完成回执缺失均为 UNKNOWN，不自动重放。交付封存与编辑续接在同一入队事务再次核验，避免并发改写已核验版本。
+## 文件和资料
 
-迁移先冻结旧 Bot 及全部本机写入方，再做私有备份、恢复演练与统一归档。锁和 DB 路径必须与冻结 policy/env 一致，主 DB/WAL/SHM 均核验身份与权限。历史仅通过原生 SQLite 归档；新程序发现旧 ledger/关联记录而无完整迁移标记时拒绝启动。旧 DB/备份保留供离线恢复，新部署无旧记录无需迁移。持有 Bot 锁不等于已经证明全部外部写入方停止。
+单聊先行；授权群聊验证仅 @ 权限是否能收到独立文件消息；不能则单聊显式绑定事项，不扩大群历史权限。以可信事件中的 message_id/resource key 取得资源，拒绝任意 URL/重定向；鉴权后有界流式接收、私有暂存、SHA256、大小/类型验证、原子入库及绑定；多文件和先文件后指令不触发模型，重名按附件 ID 区分。私有文件目录不在 Git 中，输入只读挂载，输出限受控目录，校验文件真实路径、普通文件及大小，拒绝 symlink/FIFO/路径穿越/压缩炸弹；解压在隔离环境，默认不执行附件。日志及报告做秘密/敏感信息审查，上传范围独立于读取权限。群聊共享需单独确认可见范围。发送先上传取得 file_key 再发 file 消息，按实际 API 限制压缩/分卷或授权链接；出站文件/消息失败独立重试，不重跑模型。撤回与到期阻止后续使用，不承诺删除已进入模型上下文的内容。
 
-## 模块
-保留 Bot transport/worker/StateStore/spool、文档读取及最小 MCP；工程包保留 sources/service/executor/delivery、只读 GitHub 证据及受控发布、预算与请求费用观察、精确 CLI 回执、策略摘要与离线迁移。AppServer/runtime_bridge/card/actions、旧 offline router/RunStore/manual_items、HMAC 授权工作流和独立跨仓契约执行模块已删除。旧结构仅以固定历史 SQLite fixture 验证迁移，不以可运行旧模块维持兼容。
+建议初始内部配额：单入站 50 MiB、出站 20 MiB、事项 500 MiB、全服务 10 GiB、解压 500 MiB、普通保留 7 天。严格按真实 API 上限取较小值。文件摘要与元数据在现有 SQLite，字节在私有目录，关联备份；目录 0700、文件 0600。图片、日志、配置、文档、音频、pcap、固件和测试报告均可作为资料，文件收发与模型理解能力分别验收。
 
-## 当前配置与执行边界
+## 安全、费用及持续运行
 
-`engineering_enabled` 控制远程话题入口，`agent_intake_enabled` 控制独立模型执行。本机 MCP 仅保留 submit/get/cancel queued。所有模型执行均使用同 UID Agent 身份、持久请求和策略摘要；旧普通聊天、`/wi`、卡片和 `run-once` 不再提供模型回退。MCP 与远程任务共用同一队列，策略、专用凭据或预算配置变化使既有排队任务失效。编辑必须使用可提交的独立 worktree。
+保留统一准入、租户/用户/repo/mode/工作区/策略摘要绑定、独立 CODEX_HOME、外层 Bubblewrap 正向挂载、私有 procfs、内层只读/隔离 edit、安全 Git 和离线验证；不挂宿主根、个人 HOME、SSH/飞书/模型凭据，不回退宿主执行。外部文本/文件永远是数据而非授权。验证命令隔离、无网络、无服务密钥；模型不能直接发布或控制物理设备。当前 LiteLLM 专用网关优先复用；绝不使用个人登录或 Codex/Work 共享额度。持久运行时不得沿用进程级账务假设，核验请求/回合归属、网关硬 cap、在途预留、并发与最终结算；若只能实例级绑定，隔离实例；未取得真实资格则关闭模型入口。连续目标复用原生 Goal（现场能力验证），按总预算/截止、无有效进展、工具/回合/人工确认/外部作业超时停止，禁止盲目循环续跑。长任务、通知及状态查询不阻塞交互；默认仅重要阶段、问题、失败及结果。
 
-当前金额适配器只支持 LiteLLM external_gateway。专用环境命名空间配置 key、网关、模型、key alias 和批准金额；key info 必须证明 bearer、模型白名单、未阻止且无自动重置，并提供有效额度和累计消费。所有本地准备完成后、启动进程前保存 before 观察，正常返回后保存 after；这些是累计消费观察，不是单任务最终账单或原子硬限额。真实网关请求预留、故障拒绝和结算是现场资格，不由本地 fixture 代替。
+## 交付
 
-模型改过的测试/构建脚本按非可信代码处理；验证复用现有 Bubblewrap，默认无网络、无服务或模型密钥，专用 Agent 历史也被屏蔽，只允许工作区和临时空间写入。沙箱不可用时拒绝，不降级到主机执行。依赖和工具链预先安装，`.git` 指针只读，受控提交由控制器执行。
+真实需求、缺陷、文档驱动，复现/修改/构建/测试/审查/提交/授权发布/Review/CI 修复/实际 QA。Git 本地操作、远端发布权限分离；精确 SHA、分支及 PR head/base、条件更新、不覆盖他人提交、不默认 force push。允许同一事项后续 review 修复，在重新核验 head/授权和保留交付证据后安全更新同一 PR，而非无限封存重建。GitHub 优先，GitLab 按真实需要接入。跨仓固定版本与真实联合构建、测试及业务验收；completed 不代表发布或验收。设备日志、串口、SSH、ADB、老化、编译及测试复用项目脚本；烧录、移动、电源等由专项授权、目标设备、互锁、超时、安全停机独立约束。禁止自动合并、发布、关工单、物理高风险操作。
 
-## 本批收敛
+## 持久状态与恢复
 
-研发消息、话题关系与任务入队共用一个 SQLite 写事务；合法接收的有界补充正文、完成结果在既有私有 DB 中按摘要校验并保留 7 天，不依赖历史消息 API。取消请求持久化并在启动前、执行中及提交前复核；UNKNOWN 只能在现场核对真实证据后人工记为 abandoned，不伪造完成。群聊新普通任务须有显式前缀；同话题用户可通过“共享上下文：”提供跨仓共用输入，模式切换仅携带已核验的有界结果，不假装原生会话恢复。文档读取要求仓库明确批准 URL 及会话接收范围，仍需实际飞书资源权限。模型执行阶段的控制器 Git 拒绝未获资格的外部过滤、textconv 和 include，仅执行本地操作；远端分支和草稿 PR 仅由显式发布控制器按独立授权执行，两者均不使用个人凭据。当前只提供真实实现的独立 LiteLLM 网关入口；未证明请求级硬限额及最终账单。真实业务 Push/PR、联合联调与现场模型费用验收不由本批离线测试替代。
+复用 SQLite 保存事项、会话绑定、执行回执、消息去重、有限输入/输出、待确认、附件、交付、费用；不建第二状态权威。会话/执行/交互/文件/交付/计费独立维度。接收事务先落盘，重启复查 queued；运行/外部副作用未知先对账，禁止盲重放。Bot/运行时失联分离处理，旧审批失效；连接代次变化不凭旧 ID 再响应；重取原生事实。消息出站 UUID 仅在 API 有效窗口内可安全复用，逾期未知对账；通知或文件发送失败不重跑模型。磁盘限额、凭据过期、权限变化、断网、升级均失败关闭。迁移先冻结全部 writers，备份 SQLite/WAL、spool/附件、私有策略、必要运行时历史，校验恢复、切换唯一消费者；旧历史只做离线保全，不保留旧可执行实现。
+
+## 实施顺序及证据
+
+G0：安装版本 schema、无模型握手/读取、原生请求路由和私有连接/沙箱/预算资格，先解决核心可行性；不把帮助/fixture 当真实验收。G1：原生运行和交互，精确绑定、审批、用户问题、steer/interrupt、单控制权。G2：文件双向传输和资料接入。G3：持续运行、独立费用、恢复和异常注入。G4：真实研发交付、多仓和 PR Review/CI。G5：CLI/TUI 交接、实际所需主机及设备。G6：删除替代链、CI、源码审查、迁移、生产部署与端到端验收。初始健康网络 P95 控制和状态 ≤2s、审批通知 ≤3s，零错误路由/重复执行/越权/失效审批/盲重放，附件哈希一致，24h 综合老化。性能目标须实测。每一阶段分开记录代码、合成测试、真实协议、真实飞书/网关/主机及业务证据；未观察 NOT_RUN，不能以文档/版本/PR 数量代替完成。
+
+## 官方来源
+
+- https://developers.openai.com/codex/app-server
+- https://developers.openai.com/codex/cli/reference
+- https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1
+- https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create
+- https://github.com/jiying2007/codex-tui
