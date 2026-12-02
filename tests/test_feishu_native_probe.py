@@ -1,0 +1,117 @@
+"""No model, credentials, network or real Codex required for protocol fixtures."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "feishu-native-probe.py"
+SPEC = importlib.util.spec_from_file_location("feishu_native_probe", SCRIPT)
+probe = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(probe)
+
+SERVER = r"""
+import json, sys, time
+case = sys.argv[1]
+def read():
+    return json.loads(sys.stdin.readline())
+def emit(value):
+    print(json.dumps(value), flush=True)
+init = read()
+assert init["method"] == "initialize"
+assert init["id"] == "init"
+if case == "timeout":
+    time.sleep(60)
+elif case == "eof":
+    pass
+elif case == "bad_json":
+    print("{", flush=True)
+elif case == "duplicate":
+    print('{"id":"init","id":"other","result":{}}', flush=True)
+elif case == "server_request":
+    emit({"id": "init", "method": "item/commandExecution/requestApproval",
+          "params": {}})
+elif case == "wrong_id":
+    emit({"id": 1, "result": {"userAgent": "fixture"}})
+elif case == "rejected":
+    emit({"id": "init", "error": {"code": -1, "message": "secret"}})
+elif case == "oversize":
+    print("x" * (1024 * 1024 + 1), flush=True)
+else:
+    emit({"method": "configWarning", "params": {}})
+    emit({"id": "init", "result": {"userAgent": "fixture"}})
+    assert read() == {"method": "initialized", "params": {}}
+    assert read() == {"id": "list", "method": "thread/list", "params": {"limit": 1}}
+    data = [{"id": "unexpected"}] if case == "nonempty" else []
+    emit({"id": "list", "result": {"data": data, "nextCursor": None}})
+    assert not sys.stdin.readline()
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "deployment probe is POSIX only")
+class NativeProbeTests(unittest.TestCase):
+    def fixture(self, case, timeout=3):
+        return probe.observe_rpc([sys.executable, "-u", "-c", SERVER, case],
+                                 timeout, {"PATH": os.defpath})
+
+    def test_readonly_handshake(self):
+        self.assertEqual(self.fixture("ok"),
+                         {"initialize": True, "empty_thread_list": True})
+
+    def test_protocol_failures(self):
+        for case, reason in (
+            ("wrong_id", "response_id_mismatch"),
+            ("server_request", "unexpected_server_request"),
+            ("duplicate", "duplicate_json_key"),
+            ("bad_json", "invalid_json"),
+            ("rejected", "rpc_rejected"),
+            ("nonempty", "unexpected_nonempty_probe_home"),
+            ("eof", "unexpected_eof"),
+            ("oversize", "oversize_frame"),
+        ):
+            with self.subTest(case=case), self.assertRaisesRegex(probe.ProbeError, reason):
+                self.fixture(case)
+
+    def test_timeout_is_bounded(self):
+        with self.assertRaisesRegex(probe.ProbeError, "rpc_timeout"):
+            self.fixture("timeout", timeout=0.1)
+
+    def test_schema_literals_not_description(self):
+        schema = {"oneOf": [{"properties": {"method": {"enum": ["thread/list"]}}},
+                            {"properties": {"method": {"const": "turn/start"}}}],
+                  "description": "turn/interrupt"}
+        self.assertEqual(probe.methods_in_schema(schema), {"thread/list", "turn/start"})
+
+    def test_schema_inventory_missing_and_hash(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            for name in ("ClientRequest", "ServerRequest", "ServerNotification"):
+                (path / (name + ".json")).write_text(json.dumps({
+                    "properties": {"method": {"const": "thread/list"}}
+                }), encoding="utf-8")
+            result = probe.inventory(path)
+            self.assertIn("thread/list", result["ClientRequest"]["present"])
+            self.assertIn("turn/start", result["ClientRequest"]["missing"])
+            self.assertEqual(len(result["ClientRequest"]["sha256"]), 64)
+            (path / "ServerRequest.json").unlink()
+            (path / "ServerRequest.json").symlink_to(path / "ClientRequest.json")
+            with self.assertRaisesRegex(probe.ProbeError, "schema_missing_or_invalid"):
+                probe.inventory(path)
+
+    def test_sandbox_positive_mounts(self):
+        argv = probe.sandbox_prefix(Path("/usr/bin/bwrap"), Path("/home/private/codex"),
+                                    Path("/tmp/private-probe"))
+        self.assertIn("--unshare-all", argv)
+        self.assertIn("--clearenv", argv)
+        self.assertIn("--die-with-parent", argv)
+        self.assertEqual(argv[-2:], ["--", "/probe/codex"])
+        self.assertNotIn("/", argv)
+        self.assertNotIn("/home", argv)
+        self.assertNotIn("/etc", argv)
+
+
+if __name__ == "__main__":
+    unittest.main()
