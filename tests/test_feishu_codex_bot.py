@@ -759,6 +759,91 @@ class FeishuCodexBotTest(unittest.TestCase):
             self.assertEqual("completed",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=?",
                                                     (task_id,)).fetchone()[0])
 
+    def test_explicit_local_handoff_uses_completed_native_receipt_and_one_use_code(self):
+        import io
+        from tools.codex_assets.feishu_engineering_agent.handoff import issue,redeem
+        from tools.codex_assets.feishu_engineering_agent.models import InboundEvent,IntakeRejected
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        cfg=self.agent_config()
+        store=feishu_codex_bot.StateStore(cfg.state_db)
+        transport=mock.Mock()
+        runner=feishu_codex_bot.CodexRunner(cfg)
+        bot=feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        task=self.event(message_id="om_handoff_task",text="分析启动异常")
+        task.header=types.SimpleNamespace(tenant_key="tenant")
+        task.event.message.chat_type="p2p"
+        bot.on_message(task)
+        task_id=store.pending()[0]["id"]
+        job=bot._decode_job(bot.spool.get(task_id),store.queued_task(task_id))
+        self.assertTrue(store.claim_queued(task_id))
+        with native_process_fixture(self,answer="fixture result "+cfg.agent_openai_api_key):
+            result=runner.run(job,"",persistent_session=True)
+        bot._engineering_executor.finish(job,result,None)
+        store.complete_with_output(task_id,result.text)
+        scope=frozenset({"codex"})
+        text="/handoff "+str(task_id)
+        topic="root:om_handoff_task"
+        event=InboundEvent("feishu_message","tenant",cfg.target_chat_id,"ou_owner","om_handoff",text)
+        other=InboundEvent("feishu_message","tenant",cfg.target_chat_id,"ou_other","om_other_handoff",text)
+        for candidate,selected,direct in ((other,topic,True),(event,"root:other",True),(event,topic,False)):
+            with self.assertRaises(IntakeRejected):
+                issue(cfg,store,candidate,selected,scope,task_id,direct=direct)
+        message=self.event(message_id="om_handoff",text=text)
+        message.header=task.header
+        message.event.message.chat_type="p2p"
+        message.event.message.root_id="om_handoff_task"
+        transport.send_text.reset_mock()
+        with mock.patch.object(feishu_codex_bot.threading,"Thread",side_effect=lambda **kwargs:
+                types.SimpleNamespace(start=lambda:kwargs["target"](*kwargs["args"]))):
+            bot.on_message(message)
+        reply="".join(call.args[1] for call in transport.send_text.call_args_list)
+        code=reply.split("：",1)[1].splitlines()[0]
+        self.assertRegex(code,r"^[a-f0-9]{32}$")
+        with store._connect() as db:
+            self.assertEqual(hashlib.sha256(code.encode()).hexdigest(),db.execute(
+                "SELECT code_sha256 FROM engineering_local_handoffs").fetchone()[0])
+            self.assertNotIn(code,"\n".join(db.iterdump()))
+        with self.assertRaises(IntakeRejected):
+            issue(cfg,store,event,topic,scope,task_id,direct=True)
+        output=io.StringIO()
+        with mock.patch.object(feishu_codex_bot.BotConfig,"from_values",return_value=cfg), \
+                mock.patch("sys.stdin.isatty",return_value=True), \
+                mock.patch("getpass.getpass",return_value=code), \
+                mock.patch.object(feishu_codex_bot,"CodexRunner") as new_runner, \
+                mock.patch.object(feishu_codex_bot,"FeishuTransport") as new_transport, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(0,feishu_codex_bot.run(self.env_args("redeem-handoff")))
+        new_runner.assert_not_called()
+        new_transport.assert_not_called()
+        snapshot=json.loads(output.getvalue())
+        self.assertEqual(task_id,snapshot["task_id"])
+        self.assertEqual("codex",snapshot["repository"])
+        self.assertFalse(snapshot["native_thread_adopted"])
+        self.assertFalse(snapshot["model_invoked"])
+        self.assertFalse(snapshot["managed_worktree_edit_allowed"])
+        self.assertNotIn(cfg.agent_openai_api_key,output.getvalue())
+        self.assertIn("[redacted]",snapshot["result"])
+        with self.assertRaises(IntakeRejected):
+            redeem(cfg,store,code)
+        # A newer authorization revokes the previous unconsumed code.
+        def grant(mid):
+            ev=InboundEvent("feishu_message","tenant",cfg.target_chat_id,"ou_owner",mid,text)
+            return issue(cfg,store,ev,topic,scope,task_id,direct=True)
+        stale=grant("om_grant_1")
+        current=grant("om_grant_2")
+        with self.assertRaises(IntakeRejected):
+            redeem(cfg,store,stale)
+        with store._connect() as db:
+            db.execute("UPDATE engineering_local_handoffs SET expires_at=0 WHERE code_sha256=?",
+                       (hashlib.sha256(current.encode()).hexdigest(),))
+        with self.assertRaises(IntakeRejected):
+            redeem(cfg,store,current)
+        changed=grant("om_grant_3")
+        with store._connect() as db:
+            db.execute("UPDATE engineering_task_outputs SET body='changed' WHERE task_id=?",(task_id,))
+        with self.assertRaises(IntakeRejected):
+            redeem(cfg,store,changed)
+
     def test_generated_report_and_artifacts_are_only_retrievable_after_exact_completed_task(self):
         from tools.codex_assets.feishu_engineering_agent.models import InboundEvent
         from tools.codex_assets.feishu_engineering_agent.attachments import AttachmentStore, AttachmentError, snapshot_inputs
