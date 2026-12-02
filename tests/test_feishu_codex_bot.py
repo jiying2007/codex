@@ -350,7 +350,56 @@ class FeishuCodexBotTest(unittest.TestCase):
         self.write_policy()
         with self.assertRaisesRegex(feishu_codex_bot.FeishuCodexError, "artifact_upload"):
             self.config()
-        self.assertFalse(hasattr(feishu_codex_bot.FeishuTransport, "send_file"))
+        self.assertTrue(hasattr(feishu_codex_bot.FeishuTransport, "send_file"))
+        # Explicit scoped file retrieval is not the retired automatic artifact uploader.
+
+    def test_real_ingress_binds_file_to_paid_task_and_readonly_mount(self):
+        import io
+        from tools.codex_assets.feishu_engineering_agent.attachments import AttachmentStore
+        self.policy.update(engineering_enabled=True, rate_limit_count=10)
+        cfg = self.agent_config()
+        store = feishu_codex_bot.StateStore(cfg.state_db)
+        transport, runner = mock.Mock(), mock.Mock()
+        bot = feishu_codex_bot.FeishuCodexBot(cfg, transport, runner, store)
+        data = b"fixture robot log\n"
+        transport.open_resource.side_effect = lambda *_: contextlib.nullcontext(io.BytesIO(data))
+        attachment = self.event(message_id="om_file")
+        attachment.header = types.SimpleNamespace(tenant_key="tenant")
+        attachment.event.message.message_type = "file"
+        attachment.event.message.chat_type = "p2p"
+        attachment.event.message.content = json.dumps({"file_key":"fixture_key","file_name":"robot.log"})
+        task = self.event(message_id="om_task", text="分析刚才的日志")
+        task.header = attachment.header
+        task.event.message.chat_type = "p2p"
+        task.event.message.root_id = "om_file"
+        with mock.patch.object(feishu_codex_bot.threading, "Thread", side_effect=lambda **kwargs:
+                types.SimpleNamespace(start=lambda: kwargs["target"](*kwargs["args"]))):
+            bot.on_message(attachment)
+            self.assertEqual([], store.pending())
+            transport.open_resource.assert_called_once()
+            runner.run.assert_not_called()
+            bot.on_message(task)
+        queued = store.pending()
+        self.assertEqual(len(queued), 1)
+        task_id = queued[0]["id"]
+        job = bot._decode_job(bot.spool.get(task_id), store.queued_task(task_id))
+        self.assertIn(hashlib.sha256(data).hexdigest(), job.task)
+        self.assertIn("/tmp/feishu-inputs/", job.task)
+        mounts = AttachmentStore(store).task_mounts(task_id, "codex")
+        self.assertEqual(len(mounts), 1)
+        source, target = mounts[0]
+        self.assertEqual(source.read_bytes(), data)
+        command = feishu_codex_bot.sandbox_command(cfg, cfg.workdir, ["codex", "--version"],
+                     dedicated=True, writable_workdir=False, attachment_mounts=mounts)
+        self.assertIn(["--ro-bind", str(source), target],
+                      [command[i:i+3] for i in range(len(command)-2)])
+        self.assertIn(["--tmpfs", str(source.parent)],
+                      [command[i:i+2] for i in range(len(command)-1)])
+        source.write_bytes(b"x" * len(data))
+        with mock.patch.object(feishu_codex_bot.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(feishu_codex_bot.FeishuCodexError, "附件失效"):
+                feishu_codex_bot.CodexRunner(cfg).run(job)
+        popen.assert_not_called()
 
     def test_local_mcp_replies_are_not_broadcast_to_group(self):
         config, store, bot, job = self.queued_agent("private-reply-1")
