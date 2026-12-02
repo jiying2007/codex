@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -56,6 +57,73 @@ class MigrationContractTest(unittest.TestCase):
         self.assertNotIn("sensitive-ephemeral", manifest)
         with self.assertRaises(MigrationRejected):
             self.plan.backup(target)
+
+    def _attachment_fixture(self, state="ready", kind="file"):
+        from tools.codex_assets.feishu_engineering_agent.attachments import ensure_schema
+        directory = self.root / "feishu-attachments"
+        directory.mkdir(mode=0o700,exist_ok=True)
+        identity = "a"*32
+        data = b"private attachment or artifact bytes"
+        with sqlite3.connect(str(self.db)) as db:
+            ensure_schema(db)
+            db.execute("INSERT INTO engineering_attachments "
+                       "(attachment_id,context_id,tenant,chat,actor,message_id,repository,kind,name,key_sha256,state,size,sha256,created_at,expires_at) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (identity,"c","t","chat","actor","m","repo",kind,"report.log","b"*64,state,
+                        len(data),hashlib.sha256(data).hexdigest(),1,2))
+        path = directory / identity
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path
+
+    def test_committed_attachment_bytes_are_paired_with_db_and_restored(self):
+        source = self._attachment_fixture(kind="artifact")
+        target = self.root / "paired-attachment"
+        self.assertEqual(1,self.plan.inspect()["attachment_count"])
+        self.assertEqual(1,self.plan.backup(target)["attachment_count"])
+        restored = MigrationPlan.rehearse_restore(target)
+        self.assertEqual(1,restored["attachment_count"])
+        backup = target / "feishu-attachments" / source.name
+        self.assertEqual(source.read_bytes(),backup.read_bytes())
+        self.assertEqual(0,backup.stat().st_mode & 0o077)
+        manifest = json.loads((target/"manifest.json").read_text())
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
+                         manifest["files"]["feishu-attachments/"+source.name])
+        backup.write_bytes(b"tamper")
+        with self.assertRaises(MigrationRejected):
+            MigrationPlan.rehearse_restore(target)
+        self.assertEqual(b"private attachment or artifact bytes",source.read_bytes())
+
+    def test_attachment_missing_or_unreconciled_bytes_block_backup(self):
+        path = self._attachment_fixture()
+        path.unlink()
+        with self.assertRaisesRegex(MigrationRejected,"missing"):
+            self.plan.backup(self.root/"missing-paired")
+        path.write_bytes(b"private attachment or artifact bytes")
+        path.chmod(0o600)
+        extra = path.with_name(path.name+".part")
+        extra.write_bytes(b"unfinished")
+        extra.chmod(0o600)
+        with self.assertRaisesRegex(MigrationRejected,"unreconciled"):
+            self.plan.backup(self.root/"orphan-paired")
+        extra.unlink()
+        with sqlite3.connect(str(self.db)) as db:
+            db.execute("UPDATE engineering_attachments SET state='receiving'")
+        with self.assertRaisesRegex(MigrationRejected,"unfinished"):
+            self.plan.backup(self.root/"receiving-paired")
+        self.assertTrue(path.exists())
+
+    def test_unpublished_stage_requires_operator_reconciliation(self):
+        stage = self.root/"feishu-output-staging"
+        stage.mkdir(mode=0o700)
+        task = stage/"task-1"
+        task.mkdir(mode=0o700)
+        pending = task/"report.log"
+        pending.write_bytes(b"unknown effect")
+        pending.chmod(0o600)
+        with self.assertRaisesRegex(MigrationRejected,"unpublished"):
+            self.plan.backup(self.root/"unpublished-paired")
+        self.assertTrue(pending.exists())
 
     def test_restore_includes_spool_manifest_and_empty_spool(self):
         nested = self.spool / "manifest.json"
