@@ -308,6 +308,9 @@ class ContextPublication:
                     raise IntakeRejected("该会话已有不同的发布意图；禁止覆盖或重推")
                 created = False
             else:
+                from .attachments import task_has_recalled_input
+                if task_has_recalled_input(db,row["task_id"]):
+                    raise IntakeRejected("研发结果使用过已撤回附件；禁止新发布，请人工审查已有代码并另起研发事项。")
                 self.pusher.verify_local(repo, row)
                 now = int(time.time())
                 db.execute("INSERT INTO engineering_context_publications "
