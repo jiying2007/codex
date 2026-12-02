@@ -1819,7 +1819,7 @@ class CodexRunner:
         if state.cancel_requested(job.task_id):
             raise TaskCanceled("任务在模型启动前已取消")
         before = self._observe_budget(job.task_id, "before")
-        codex_arguments[0:0] = provider_session_overrides(before["session_id"])
+        codex_arguments[len(overrides):len(overrides)] = provider_session_overrides(before["session_id"])
         command = self._isolated_command(working_directory, codex_arguments,
             dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
         if state.cancel_requested(job.task_id):
@@ -1842,7 +1842,6 @@ class CodexRunner:
         intent_written = False
         receipt = None
         closed_cleanly = False
-        observed = False
         try:
             try:
                 rpc = NativeRpc(process, allow_server_requests=True)
@@ -1864,6 +1863,7 @@ class CodexRunner:
                 if state.cancel_requested(job.task_id):
                     raise TaskCanceled("任务在原生回合启动前已取消")
                 def authorize(candidate):
+                    nonlocal intent_written
                     if candidate != binding or state.cancel_requested(job.task_id):
                         return False
                     self.config.validate_agent_runtime()
@@ -1881,7 +1881,6 @@ class CodexRunner:
                             status TEXT NOT NULL CHECK(status IN ('intent','completed','interrupted','failed','unknown')))""")
                         db.execute("INSERT INTO engineering_native_turns(task_id,generation,thread_id,accounting_id,status) VALUES (?,?,?,?,'intent')",
                                    (job.task_id,rpc.generation,binding.thread_id,before["session_id"]))
-                    nonlocal intent_written
                     intent_written = True
                     return True
                 receipt = session.run_turn(
@@ -1921,7 +1920,6 @@ class CodexRunner:
                             if pipe is not None and not pipe.closed:
                                 pipe.close()
                         self._observe_budget(job.task_id, "after")
-                        observed = True
             if (not intent_written or receipt is None or not closed_cleanly
                     or receipt.thread_id != binding.thread_id):
                 raise CodexOutcomeUnknown("原生回合或正常退出回执未核实，禁止自动重放")
@@ -1976,14 +1974,16 @@ class CodexRunner:
             # cleanup or accounting fault must not appear retryable.
             raise CodexOutcomeUnknown("原生执行或费用回执未知；禁止自动重放") from None
         finally:
-            if intent_written:
-                with state._connect() as db:
-                    db.execute("UPDATE engineering_native_turns SET status='unknown' WHERE task_id=? AND status='intent'",
-                               (job.task_id,))
-            with self._lock:
-                self._running.pop(job.task_id, None)
-                self._native_sessions.pop(job.task_id, None)
-                self._canceled.discard(job.task_id)
+            try:
+                if intent_written:
+                    with state._connect() as db:
+                        db.execute("UPDATE engineering_native_turns SET status='unknown' WHERE task_id=? AND status='intent'",
+                                   (job.task_id,))
+            finally:
+                with self._lock:
+                    self._running.pop(job.task_id, None)
+                    self._native_sessions.pop(job.task_id, None)
+                    self._canceled.discard(job.task_id)
 
     def cancel_task(self, task_id: int, sender: str) -> bool:
         """Interrupt the exact turn; process termination is only the stop fallback."""
