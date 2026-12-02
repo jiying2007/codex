@@ -2627,17 +2627,24 @@ class FeishuCodexBot:
         message_id = getattr(event,"message_id",None)
         if chat != self.config.target_chat_id:
             return
+        from .feishu_engineering_agent.models import IntakeRejected
         try:
             affected = self._attachments.recall_message(tenant,chat,message_id)
-            for row in affected:
+        except (IntakeRejected,ValueError):
+            return
+        except Exception:
+            # Never acknowledge a failed persistent recall as successful.
+            # The SDK/platform determines whether the event is redelivered.
+            raise FeishuCodexError("attachment_recall_persist_failed") from None
+        for row in affected:
+            try:
                 if row["status"]=="running":
                     self.runner.cancel_task(row["id"],row["sender_open_id"])
                 else:
                     self.spool.discard(row["id"])
-        except Exception:
-            # Do not print raw SDK events, file identities or credentials.
-            # A failed persistent recall must be visible to the operator.
-            print("[ERROR] attachment_recall_not_fully_reconciled",flush=True)
+            except Exception:
+                # Cancellation is already durable. The worker will recheck it.
+                print("[WARN] recalled_attachment_stop_or_cleanup_pending",flush=True)
 
     def on_message(self, data: Any) -> None:
         """One authenticated Feishu ingress; no global command fallback."""
@@ -2834,7 +2841,10 @@ class FeishuCodexBot:
         for index in range(self.config.worker_count):
             threading.Thread(target=self.worker, name=f"feishu-codex-worker-{index + 1}", daemon=True).start()
         threading.Thread(target=self._poll_pending, name="feishu-codex-pending", daemon=True).start()
-        self.transport.start(self.on_message, recall_callback=self.on_recalled if self._attachments is not None else None)
+        if self._attachments is not None:
+            self.transport.start(self.on_message,recall_callback=self.on_recalled)
+        else:
+            self.transport.start(self.on_message)
 
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
