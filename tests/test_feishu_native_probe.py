@@ -144,6 +144,31 @@ class NativeProbeTests(unittest.TestCase):
             with self.assertRaises(probe.ProbeError):
                 probe.exercise_command_sandbox(connection,5)
 
+    def test_synthetic_turn_probe_reuses_exact_thread_and_distinct_accounting(self):
+        with tempfile.TemporaryDirectory() as root:
+            root=Path(root)
+            calls=[]
+            def observe(argv,timeout,env,diagnostic,**kwargs):
+                stage=argv[argv.index("/probe/model-fixture.py")+1]
+                calls.append((stage,kwargs["fixture_turn"],argv))
+                (root/"fixture-work"/("turn-fixture-"+stage+".json")).write_text(json.dumps(
+                    {"requests":1,"header_verified":True,"history_verified":True}),encoding="utf-8")
+                return {"turn_started":True,"thread_released":True,"fixture_thread_id":"exact-thread",
+                        "fixture_turn_id":"turn-"+stage}
+            with mock.patch.object(probe,"observe_rpc",side_effect=observe):
+                receipt=probe.exercise_synthetic_turns(Path("/usr/bin/bwrap"),Path("/trusted/codex"),root,5,{},False)
+            self.assertTrue(receipt["native_thread_resumed"])
+            self.assertEqual(2,receipt["synthetic_responses"])
+            self.assertEqual(0,receipt["real_model_calls"])
+            self.assertIsNone(calls[0][1][0])
+            self.assertEqual("exact-thread",calls[1][1][0])
+            self.assertIn("--unshare-all",calls[0][2])
+            self.assertIn("--clearenv",calls[0][2])
+            self.assertNotIn("--share-net",calls[0][2])
+            self.assertTrue(any("127.0.0.1:18765/v1" in a for a in calls[0][2]))
+            self.assertTrue(any("000000000021" in a for a in calls[0][2]))
+            self.assertTrue(any("000000000022" in a for a in calls[1][2]))
+
     def test_sandbox_positive_mounts(self):
         argv = probe.sandbox_prefix(Path("/usr/bin/bwrap"), Path("/home/private/codex"),
                                     Path("/tmp/private-probe"))
