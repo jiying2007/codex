@@ -211,7 +211,7 @@ class AttachmentStore:
             raise AttachmentError("invalid_attachment_id")
         return self._directory() / identity
 
-    def _reserve(self, event, topic, allowed, direct, attachment):
+    def reserve(self, event, topic, allowed, direct, attachment):
         with self.store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             scope = (event.tenant, event.chat, event.actor)
@@ -261,10 +261,21 @@ class AttachmentStore:
                         now, now + RETENTION))
             return identity, "receiving", True
 
-    def receive(self, event, topic, allowed, direct, attachment, open_stream):
-        identity, state, created = self._reserve(event, topic, allowed, direct, attachment)
+    def receive(self, event, topic, allowed, direct, attachment, open_stream, *, reservation=None):
+        identity, state, created = (self.reserve(event, topic, allowed, direct, attachment)
+                                    if reservation is None else reservation)
         if not created:
             return identity, state
+        with self.store._connect() as db:
+            row = db.execute("SELECT a.*,c.topic FROM engineering_attachments a JOIN engineering_contexts c "
+                             "ON a.context_id=c.context_id WHERE attachment_id=?", (identity,)).fetchone()
+            if (row is None or row["state"] != "receiving" or row["topic"] != topic
+                    or (row["tenant"],row["chat"],row["actor"],row["message_id"]) !=
+                       (event.tenant,event.chat,event.actor,event.event_id)
+                    or row["key_sha256"] != hashlib.sha256(attachment.key.encode()).hexdigest()
+                    or row["name"] != attachment.name or row["kind"] != attachment.kind
+                    or (row["repository"] and row["repository"] not in allowed)):
+                raise AttachmentError("attachment_reservation_mismatch")
         path = None
         part = None
         created_part = False
@@ -330,6 +341,11 @@ class AttachmentStore:
                 db.execute("UPDATE engineering_attachments SET state='failed' WHERE attachment_id=? AND state='receiving'",
                            (identity,))
             raise AttachmentError("附件接收失败；未启动模型，请核对权限或重新发送新消息。") from None
+
+    def abandon_reservation(self, identity):
+        with self.store._connect() as db:
+            db.execute("UPDATE engineering_attachments SET state='failed' WHERE attachment_id=? AND state='receiving'",
+                       (identity,))
 
     @contextmanager
     def verified_file(self, row):
