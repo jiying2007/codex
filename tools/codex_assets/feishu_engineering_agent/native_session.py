@@ -287,6 +287,8 @@ class NativeSession:
                     or value["tokenBudget"]!=goal_token_budget or value.get("status") not in GOAL_STATUSES
                     or any(type(value.get(k)) is not int or value[k]<0 for k in ("tokensUsed","timeUsedSeconds"))):
                 raise NativeTurnError("goal_identity_or_budget_changed")
+            if value["status"]=="active" and value["tokensUsed"]>=goal_token_budget:
+                raise NativeTurnError("goal_active_after_token_limit")
             return value
         # The start response and notifications may interleave. Only an exact
         # turn/started notification or exact start response establishes identity.
@@ -334,7 +336,8 @@ class NativeSession:
                                 or not isinstance(thread.get("status"),dict)
                                 or thread["status"].get("type")!="idle"):
                             raise NativeTurnError("goal_terminal_thread_not_idle")
-                        if current["status"]=="complete" and last_status=="completed":
+                        if (current["status"]=="complete" and last_status=="completed"
+                                and current["tokensUsed"]<=goal_token_budget):
                             status="completed"
                         else:
                             status="interrupted" if self._goal_stop_requested else "failed"
@@ -448,10 +451,10 @@ class NativeSession:
                                 if not goal_mode:
                                     self._finished = True
                             if goal_mode:
-                                last_turn,last_status=self._active_turn,status
-                                on_completed(thread_id,last_turn,status)
                                 with self._lock:
+                                    last_turn,last_status=self._active_turn,status
                                     self._active_turn=""
+                                on_completed(thread_id,last_turn,status)
                                 started=False
                                 if status!="completed" and not self._goal_stop_requested:
                                     raise NativeTurnError("goal_turn_failed_or_interrupted")
