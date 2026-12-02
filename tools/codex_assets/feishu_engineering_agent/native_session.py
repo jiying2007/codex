@@ -327,6 +327,13 @@ class NativeSession:
                         if current["status"]!=goal_state["status"] or current["tokensUsed"]<goal_state["tokensUsed"]:
                             raise NativeTurnError("goal_terminal_status_changed")
                         on_goal(current)
+                        thread_read=self._call("thread/read",{"threadId":thread_id,"includeTurns":False},
+                                               min(max(deadline-time.monotonic(),.01),10))
+                        thread=thread_read.get("thread") if isinstance(thread_read,dict) else None
+                        if (not isinstance(thread,dict) or thread.get("id")!=thread_id
+                                or not isinstance(thread.get("status"),dict)
+                                or thread["status"].get("type")!="idle"):
+                            raise NativeTurnError("goal_terminal_thread_not_idle")
                         if current["status"]=="complete" and last_status=="completed":
                             status="completed"
                         else:
@@ -384,6 +391,8 @@ class NativeSession:
                         if not isinstance(params,dict):
                             raise NativeTurnError("invalid_goal_notification")
                         if params.get("threadId")!=thread_id:
+                            if goal_mode:
+                                raise NativeTurnError("foreign_goal_mutation")
                             continue
                         if not goal_mode or method=="thread/goal/cleared":
                             raise NativeTurnError("unadmitted_goal_mutation")
