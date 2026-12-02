@@ -48,6 +48,8 @@ else:
     data = [{"id": "unexpected"}] if case == "nonempty" else []
     emit({"id": "list", "result": {"data": data, "nextCursor": None}})
     assert not sys.stdin.readline()
+    if case == "shutdown_error":
+        sys.exit(7)
 """
 
 
@@ -71,6 +73,7 @@ class NativeProbeTests(unittest.TestCase):
             ("nonempty", "unexpected_nonempty_probe_home"),
             ("eof", "unexpected_eof"),
             ("oversize", "oversize_frame"),
+            ("shutdown_error", "rpc_shutdown_failed"),
         ):
             with self.subTest(case=case), self.assertRaisesRegex(probe.ProbeError, reason):
                 self.fixture(case)
