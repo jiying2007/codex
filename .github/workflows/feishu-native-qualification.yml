@@ -47,5 +47,5 @@ jobs:
           echo "source_checkout=$(git rev-parse HEAD)"
           env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/bin/python3 -B scripts/feishu-native-probe.py \
-            --codex-bin "$RUNNER_TEMP/feishu-native-reference/codex" --timeout 45
+            --codex-bin "$RUNNER_TEMP/feishu-native-reference/codex" --timeout 45 --diagnostic
           echo "production_qualified=false; actual_feishu=false; actual_gateway=false"
