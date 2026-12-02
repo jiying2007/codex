@@ -36,7 +36,11 @@ def native_server_args(config, accounting_id=None):
     return args + [
         "-c", 'approval_policy="on-request"',
         "-c", 'sandbox_workspace_write.network_access=false',
+        # include_only is a filter, not an environment source. The native
+        # Linux sandbox launcher needs a real PATH to find system Bubblewrap.
+        # Do not inherit the server's dedicated provider credential.
         "-c", 'shell_environment_policy.inherit="none"',
+        "-c", 'shell_environment_policy.set.PATH="/usr/local/bin:/usr/bin:/bin"',
         "-c", 'shell_environment_policy.include_only=["PATH","HOME","LANG","LC_ALL","LC_CTYPE","TERM","TMPDIR"]',
         "app-server", "--listen", "stdio://",
     ]
