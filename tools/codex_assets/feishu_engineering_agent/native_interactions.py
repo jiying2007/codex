@@ -15,7 +15,6 @@ import time
 import uuid
 
 from .models import IntakeRejected
-from .native_session import NativeTurnError
 
 QUESTION = "item/tool/requestUserInput"
 COMMAND = "item/commandExecution/requestApproval"
@@ -207,6 +206,8 @@ class NativeInteractions:
     def register(self, task_id, token, params):
         binding = self._scope(task_id)
         identity = uuid.uuid4().hex
+        if _hash(params) != token.params_sha256:
+            raise IntakeRejected("native_request_payload_changed")
         message = self._render(identity, token, params)
         with self._lock:
             session = self._live.get(task_id)
@@ -258,7 +259,7 @@ class NativeInteractions:
                                  (identity,)).fetchone()
             if row is not None and row["status"] == "pending" and row["expires_at"] > int(time.time()):
                 messages.append(self._render(identity, token, params))
-        return "\n\n".join(messages) if messages else "当前授权话题无有效待确认请求。"
+        return "\n\n".join(messages[:5])[:12000] if messages else "当前授权话题无有效待确认请求。"
 
     def respond(self, event, topic, allowed, identity, action, body):
         if not ID.fullmatch(identity):
@@ -272,6 +273,8 @@ class NativeInteractions:
             session = self._live.get(task_id)
             if session is None:
                 raise IntakeRejected("原生运行实例已离线。")
+            if _hash(params) != token.params_sha256:
+                raise IntakeRejected("native_request_payload_changed")
             response = response_for(token.method, params, action, body)
             # Claim durable intent before writing the original RPC once.
             with self.store._connect() as db:
