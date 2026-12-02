@@ -65,7 +65,7 @@ elif case == "early_done":
 else:
     started()
     reply(req, {"turn": {"id": turn, "status": "inProgress"}})
-    if case in ("interactive", "unrouted", "foreign_request", "unresolved"):
+    if case in ("interactive", "unrouted", "foreign_request", "unresolved", "submitted_unresolved"):
         emit({"id": 9, "method": "item/commandExecution/requestApproval",
               "params": {"threadId": other if case == "foreign_request" else tid,
                          "turnId": turn, "command": "fixture-only"}})
@@ -76,6 +76,9 @@ else:
             reply(control, {"turnId": turn})
             assert read() == {"id": 9, "result": {"decision": "decline"}}
             event("serverRequest/resolved", threadId=tid, requestId=9)
+        if case == "submitted_unresolved":
+            assert read() == {"id": 9, "result": {"decision": "decline"}}
+            completed()
         if case == "unresolved":
             completed()
     if case == "interrupt":
@@ -191,6 +194,40 @@ class NativeSessionTests(unittest.TestCase):
                 bind(value)
                 with self.assertRaisesRegex(NativeTurnError, reason):
                     execute(value, on_request=route)
+
+    def test_interaction_deadline_stops_wait_without_auto_response(self):
+        with session("unrouted") as value:
+            bind(value)
+            tokens = []
+            def route(token, params):
+                tokens.append(token)
+                return True
+            with self.assertRaisesRegex(NativeTurnError,"interaction_timeout"):
+                value.run_turn("fixture task",authorize=lambda _:True,on_request=route,
+                               timeout=3,interaction_timeout=.1)
+            self.assertEqual(1,len(tokens))
+            with self.assertRaisesRegex(NativeTurnError,"no_active_turn"):
+                value.respond(tokens[0],{"decision":"decline"},authorize=lambda *_:True)
+
+    def test_submitted_response_requires_native_resolution_before_terminal(self):
+        with session("submitted_unresolved") as value:
+            bind(value)
+            def route(token, params):
+                value.respond(token,{"decision":"decline"},authorize=lambda *_:True)
+                return True
+            with self.assertRaisesRegex(NativeTurnError,"terminal_with_unresolved_interactions"):
+                execute(value,on_request=route)
+
+    def test_started_callback_identifies_exact_turn_once(self):
+        for case in ("normal","early_done"):
+            with self.subTest(case=case),session(case) as value:
+                bind(value)
+                seen = []
+                receipt = value.run_turn("fixture task",authorize=lambda _:True,
+                                         on_request=lambda *_:False,
+                                         on_started=lambda thread,turn:seen.append((thread,turn)),timeout=3)
+                self.assertEqual([(THREAD,TURN)],seen)
+                self.assertEqual(TURN,receipt.turn_id)
 
     def test_interrupt_uses_exact_active_turn(self):
         with session("interrupt") as value, ThreadPoolExecutor(max_workers=1) as pool:
