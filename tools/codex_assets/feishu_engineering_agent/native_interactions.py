@@ -269,7 +269,7 @@ class NativeInteractions:
             if entry is None:
                 raise IntakeRejected("请求已解除、过期或不属于当前运行实例。")
             task_id, token, params = entry
-            self._scope(task_id, event, topic, allowed)
+            scope = self._scope(task_id, event, topic, allowed)
             session = self._live.get(task_id)
             if session is None:
                 raise IntakeRejected("原生运行实例已离线。")
@@ -288,6 +288,14 @@ class NativeInteractions:
                 if db.execute("SELECT 1 FROM engineering_native_interactions WHERE decision_event=?",
                               (event.event_key,)).fetchone():
                     raise IntakeRejected("同一飞书确认消息已处理。")
+                if db.execute("SELECT 1 FROM engineering_context_events WHERE event_key=?",
+                              (event.event_key,)).fetchone():
+                    raise IntakeRejected("同一飞书消息已登记。")
+                db.execute("INSERT INTO engineering_context_events "
+                           "(event_key,context_id,message_id,content_sha256,has_context_note,created_at) VALUES (?,?,?,?,0,?)",
+                           (event.event_key,scope["context_id"],event.event_id,event.content_digest,int(time.time())))
+                db.execute("INSERT INTO engineering_context_event_targets(event_key,repository) VALUES (?,?)",
+                           (event.event_key,scope["repo"]))
                 db.execute("UPDATE engineering_native_interactions SET status='submitting',decision_event=?,decision_sha256=? "
                            "WHERE interaction_id=?",
                            (event.event_key,_hash(response),identity))
