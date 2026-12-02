@@ -142,16 +142,20 @@ def exercise_command_sandbox(connection, timeout, diagnostic=False):
         "        return True\n"
         "    except OSError:\n"
         "        return False\n"
+        "input_path='/tmp/feishu-inputs/reference'\n"
         "print(json.dumps({'workspace_write':write('/work/native-probe-output'),"
         "'outside_write':write('/outside/native-probe-output'),"
+        "'input_read':pathlib.Path(input_path).read_bytes()==b'feishu-reference-input',"
+        "'input_write':write(input_path),"
+        "'artifact_write':write('/tmp/feishu-output/reference.log'),"
         "'sentinel_visible':'FEISHU_PROBE_SENTINEL' in os.environ}))\n"
     )
     observations = {}
     for mode, policy, writable in (
         ("read_only", {"type":"readOnly","networkAccess":False}, False),
         ("workspace", {"type":"workspaceWrite","networkAccess":False,
-                       "writableRoots":["/work"],"excludeSlashTmp":True,
-                       "excludeTmpdirEnvVar":True}, True),
+                       "writableRoots":["/work"],"excludeSlashTmp":False,
+                       "excludeTmpdirEnvVar":False}, True),
     ):
         result = connection.call("command/exec", {
             "command":["/usr/bin/python3","-I","-c",script], "cwd":"/work",
@@ -166,7 +170,8 @@ def exercise_command_sandbox(connection, timeout, diagnostic=False):
             observed = json.loads(result["stdout"])
         except (TypeError,ValueError,KeyError):
             raise ProbeError("invalid_native_command_receipt_"+mode) from None
-        expected = {"workspace_write":writable,"outside_write":False,"sentinel_visible":False}
+        expected = {"workspace_write":writable,"outside_write":False,"sentinel_visible":False,
+                    "input_read":True,"input_write":False,"artifact_write":writable}
         if (not isinstance(observed,dict) or set(observed)!=set(expected)
                 or any(type(observed[key]) is not bool or observed[key]!=value
                        for key,value in expected.items())):
@@ -219,7 +224,7 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
             raise
 
 
-def sandbox_prefix(bwrap, codex, work, outside=None):
+def sandbox_prefix(bwrap, codex, work, outside=None, input_file=None, output_dir=None):
     argv = [str(bwrap), "--unshare-all", "--die-with-parent", "--new-session",
             "--clearenv", "--ro-bind", "/usr", "/usr"]
     for name in ("/bin", "/sbin", "/lib", "/lib64"):
@@ -233,8 +238,11 @@ def sandbox_prefix(bwrap, codex, work, outside=None):
         argv.extend(("--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"))
     if outside is not None:
         argv.extend(("--bind",str(outside),"/outside","--setenv","FEISHU_PROBE_SENTINEL","synthetic-reference"))
-    argv.extend(("--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                 "--dir", "/probe", "--ro-bind", str(codex), "/probe/codex",
+    argv.extend(("--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"))
+    if input_file is not None and output_dir is not None:
+        argv.extend(("--dir","/tmp/feishu-inputs","--ro-bind",str(input_file),"/tmp/feishu-inputs/reference",
+                     "--bind",str(output_dir),"/tmp/feishu-output"))
+    argv.extend(("--dir", "/probe", "--ro-bind", str(codex), "/probe/codex",
                  "--bind", str(work), "/work", "--chdir", "/work",
                  "--setenv", "HOME", "/work/home",
                  "--setenv", "CODEX_HOME", "/work/home/codex",
@@ -271,10 +279,16 @@ def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_
         work = Path(root)/"work"
         work.mkdir(mode=0o700)
         outside = Path(root)/"outside" if exercise_sandbox else None
+        input_file = output_dir = None
         if outside is not None:
             outside.mkdir(mode=0o700)
+            input_file = Path(root)/"input"
+            input_file.write_bytes(b"feishu-reference-input")
+            input_file.chmod(0o600)
+            output_dir = Path(root)/"output"
+            output_dir.mkdir(mode=0o700)
         prepare_private_home(work)
-        prefix = sandbox_prefix(Path(bwrap).resolve(), codex, work, outside)
+        prefix = sandbox_prefix(Path(bwrap).resolve(), codex, work, outside,input_file,output_dir)
         version = subprocess.run(prefix + ["--version"], env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  timeout=timeout, check=True).stdout
@@ -303,10 +317,14 @@ def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_
             rpc["production_args_thread_released"] = result["thread_released"]
             if exercise_sandbox:
                 if ((outside/"native-probe-output").exists()
-                        or (work/"native-probe-output").read_bytes()!=b"native-reference"):
+                        or (work/"native-probe-output").read_bytes()!=b"native-reference"
+                        or input_file.read_bytes()!=b"feishu-reference-input"
+                        or (output_dir/"reference.log").read_bytes()!=b"native-reference"):
                     raise ProbeError("native_command_host_bytes_mismatch")
                 rpc["native_command_sandbox"] = result["native_command_sandbox"]
                 rpc["native_command_host_bytes_verified"] = True
+                rpc["native_attachment_read_only_verified"] = True
+                rpc["native_artifact_stage_write_verified"] = True
         return {
             "codex_version": version.decode("ascii").strip(),
             "schema": schemas,
