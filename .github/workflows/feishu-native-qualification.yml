@@ -7,6 +7,8 @@ on:
       - scripts/feishu-native-probe.py
       - tests/test_feishu_native_probe.py
       - tests/test_feishu_native_rpc.py
+      - tests/test_feishu_native_session.py
+      - tools/codex_assets/feishu_engineering_agent/native_session.py
       - tools/codex_assets/feishu_engineering_agent/native_rpc.py
       - .github/workflows/feishu-native-qualification.yml
   workflow_dispatch:
@@ -49,5 +51,5 @@ jobs:
           echo "source_checkout=$(git rev-parse HEAD)"
           env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/bin/python3 -B scripts/feishu-native-probe.py \
-            --codex-bin "$RUNNER_TEMP/feishu-native-reference/codex" --timeout 45 --diagnostic
+            --codex-bin "$RUNNER_TEMP/feishu-native-reference/codex" --timeout 45 --diagnostic --exercise-thread
           echo "production_qualified=false; actual_feishu=false; actual_gateway=false"

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """G0: offline, credential-free Codex App Server protocol observation.
 
-This probe never starts/resumes a thread or turn and never touches the Bot DB.
+This probe never starts a turn and never touches the Bot DB. Optional thread
+exercise creates only a disposable isolated native thread.
 Run against a trusted standalone native Codex executable on the deployment host.
 It does not qualify production, approvals, billing, or shared-client control.
 """
@@ -21,10 +22,11 @@ import time
 # Use the same transport that will drive production G1, not a second probe protocol.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.codex_assets.feishu_engineering_agent.native_rpc import NativeRpc, RpcFault
+from tools.codex_assets.feishu_engineering_agent.native_session import NativeSession, NativeTurnError
 
 MAX_SCHEMA = 64 * 1024 * 1024
 CLIENT_METHODS = frozenset((
-    "initialize", "thread/list", "thread/start", "thread/resume",
+    "initialize", "thread/list", "thread/start", "thread/resume", "thread/unsubscribe",
     "turn/start", "turn/steer", "turn/interrupt",
 ))
 SERVER_METHODS = frozenset((
@@ -32,7 +34,7 @@ SERVER_METHODS = frozenset((
     "item/permissions/requestApproval", "item/tool/requestUserInput",
     "mcpServer/elicitation/request",
 ))
-NOTIFICATION_METHODS = frozenset(("turn/completed", "serverRequest/resolved"))
+NOTIFICATION_METHODS = frozenset(("turn/started", "turn/completed", "item/completed", "serverRequest/resolved"))
 
 
 class ProbeError(RuntimeError):
@@ -105,14 +107,14 @@ def observe_readonly(connection, timeout):
     return {"initialize": True, "empty_thread_list": True}
 
 
-def _stop(process):
+def _stop(process, grace=2):
     try:
         if process.stdin is not None:
             process.stdin.close()
     except OSError:
         pass
     try:
-        process.wait(timeout=2)
+        process.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -124,7 +126,7 @@ def _stop(process):
     return process.returncode
 
 
-def observe_rpc(argv, timeout, env, diagnostic=False):
+def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False):
     # Keep stderr private by default. Diagnostic output is opt-in and intended
     # for the credential-free reference runner; never publish live Bot logs.
     with tempfile.TemporaryFile(mode="w+b") as errors:
@@ -135,13 +137,23 @@ def observe_rpc(argv, timeout, env, diagnostic=False):
             try:
                 connection = NativeRpc(proc)
                 try:
-                    result = observe_readonly(connection, timeout)
+                    if exercise_thread:
+                        session = NativeSession(connection)
+                        session.initialize(timeout=timeout)
+                        session.open_thread(cwd="/work", model="gpt-5.4", provider="openai",
+                                            mode="read-only", timeout=timeout)
+                        session.release_thread(timeout=timeout)
+                        result = {"initialize": True, "isolated_thread_created": True,
+                                  "thread_released": True,
+                                  "effective_policy_verified": True, "turn_started": False}
+                    else:
+                        result = observe_readonly(connection, timeout)
                 finally:
                     connection.close()
-            except RpcFault as exc:
+            except (RpcFault, NativeTurnError) as exc:
                 raise ProbeError(str(exc)) from None
             finally:
-                exit_code = _stop(proc)
+                exit_code = _stop(proc, grace=10 if exercise_thread else 2)
             if exit_code != 0:
                 raise ProbeError("rpc_shutdown_failed")
             return result
@@ -190,7 +202,7 @@ def prepare_private_home(work):
     (work / "schemas").mkdir(mode=0o700)
 
 
-def probe(codex_bin, timeout, diagnostic=False):
+def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False):
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise ProbeError("bubblewrap_unavailable")
@@ -216,6 +228,9 @@ def probe(codex_bin, timeout, diagnostic=False):
                        timeout=timeout, check=True)
         schemas = inventory(work / "schemas")
         rpc = observe_rpc(prefix + ["app-server", "--listen", "stdio://"], timeout, env, diagnostic)
+        if exercise_thread:
+            rpc.update(observe_rpc(prefix + ["app-server", "--listen", "stdio://"],
+                                   timeout, env, diagnostic, exercise_thread=True))
         return {
             "codex_version": version.decode("ascii").strip(),
             "schema": schemas,
@@ -236,11 +251,13 @@ def main():
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--diagnostic", action="store_true",
                         help="opt-in bounded stderr for isolated reference runner only; do not publish host diagnostics")
+    parser.add_argument("--exercise-thread", action="store_true",
+                        help="create a disposable isolated read-only native thread, no model turn")
     args = parser.parse_args()
     if not 1 <= args.timeout <= 120:
         parser.error("--timeout must be 1..120 seconds")
     try:
-        result = probe(args.codex_bin, args.timeout, args.diagnostic)
+        result = probe(args.codex_bin, args.timeout, args.diagnostic, args.exercise_thread)
     except (ProbeError, OSError, subprocess.SubprocessError) as exc:
         result = {"status": "BLOCKED", "reason": str(exc) if isinstance(exc, ProbeError)
                   else type(exc).__name__, "model_calls": 0, "production_qualified": False}
