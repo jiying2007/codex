@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 
 
 UNIT = "feishu-codex-bot.service"
@@ -194,7 +196,115 @@ def service_observation():
     return dict(line.split("=", 1) for line in (raw or "").splitlines() if "=" in line)
 
 
-def probe(root, explicit_env=None, expected_sha=None, show_paths=False):
+def _tool_path(name, search_path):
+    if not isinstance(name,str) or not name.strip() or "\x00" in name:
+        raise ValueError("invalid executable selection")
+    name=name.strip()
+    if "/" in name and not Path(name).is_absolute():
+        raise ValueError("relative executable path")
+    clean_path=os.pathsep.join(part for part in (search_path or "").split(os.pathsep)
+                               if part and Path(part).is_absolute())
+    located=shutil.which(name,path=clean_path)
+    if not located:
+        raise ValueError("configured executable unavailable")
+    path=Path(located).resolve(strict=True)
+    if parent_chain_issue(path):
+        raise ValueError("unsafe executable parent")
+    return Path(located),path
+
+
+def _binary_digest(path):
+    fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        before=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid not in (0,os.getuid())
+                or before.st_mode & 0o022 or not before.st_mode & 0o111
+                or not 4<=before.st_size<=1024*1024*1024):
+            raise ValueError("untrusted executable metadata")
+        header=stream.read(4)
+        if header!=b"\x7fELF":
+            raise ValueError("explicit standalone native ELF required")
+        digest=hashlib.sha256(header)
+        total=4
+        while True:
+            chunk=stream.read(1024*1024)
+            if not chunk:
+                break
+            total+=len(chunk)
+            if total>before.st_size:
+                raise ValueError("executable changed while hashing")
+            digest.update(chunk)
+        after=os.fstat(stream.fileno())
+        if (total!=before.st_size or
+                (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=
+                (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)):
+            raise ValueError("executable changed while hashing")
+        return digest.hexdigest()
+
+
+def native_observation(root,values,policy,search_path,path_basis):
+    """Run only the committed no-paid-model probe with minimal environment.
+
+    Do not relay untrusted raw stdout/stderr or the effective private env.
+    """
+    result={"status":"BLOCKED","path_basis":path_basis,"production_qualified":False,
+            "model_called":False,"database_opened":False,"service_changed":False}
+    try:
+        codex_link,codex=_tool_path(values.get("FEISHU_CODEX_BIN") or "codex",search_path)
+        bwrap_link,bwrap=_tool_path(policy.get("isolation_bin") or "bwrap",search_path)
+        codex_hash,bwrap_hash=_binary_digest(codex),_binary_digest(bwrap)
+    except (OSError,ValueError,RuntimeError):
+        result["reason"]="configured_native_elf_or_isolator_unavailable_or_unsafe"
+        return result
+    try:
+        script=root/"scripts/feishu-native-probe.py"
+        if not script.is_file() or has_symlink_component(script):
+            raise ValueError("probe source unavailable")
+        cmd=[sys.executable,"-I","-B",str(script),"--codex-bin",str(codex),
+             "--bwrap-bin",str(bwrap),"--timeout","45","--exercise-thread",
+             "--exercise-sandbox","--exercise-turn-fixture"]
+        completed=subprocess.run(cmd,cwd=str(root),
+            env={"PATH":"/usr/local/bin:/usr/bin:/bin","LANG":"C.UTF-8"},
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=360,check=False)
+        if completed.returncode or len(completed.stdout)>65536:
+            raise ValueError("native probe failed")
+        evidence=json.loads(completed.stdout)
+        rpc=evidence["rpc"]
+        synthetic=rpc["synthetic_turns"]
+        version=evidence["codex_version"]
+        if (evidence.get("status")!="PASS" or evidence.get("production_qualified") is not False
+                or type(evidence.get("model_calls")) is not int or evidence["model_calls"]!=0
+                or not isinstance(version,str) or not re.fullmatch(r"codex-cli [0-9][0-9A-Za-z.+-]{0,80}",version)
+                or not all(rpc.get(name) is True for name in ("initialize","empty_thread_list",
+                   "isolated_thread_created","thread_released","effective_policy_verified",
+                   "native_attachment_read_only_verified","native_artifact_stage_write_verified",
+                   "native_command_host_bytes_verified","production_args_workspace_thread"))
+                or not all(synthetic.get(name) is True for name in ("native_turn_completed",
+                   "native_thread_resumed","native_history_observed","accounting_header_verified",
+                   "native_question_answered","native_command_declined","native_declined_command_not_executed"))
+                or synthetic.get("real_model_calls")!=0 or synthetic.get("synthetic_responses")!=5):
+            raise ValueError("unqualified native receipt")
+        schema=evidence["schema"]
+        for name in ("ClientRequest","ServerRequest","ServerNotification"):
+            if (schema[name].get("missing")!=[] or
+                    not re.fullmatch(r"[a-f0-9]{64}",schema[name].get("sha256",""))):
+                raise ValueError("native schema missing methods")
+        if (codex_link.resolve(strict=True)!=codex or bwrap_link.resolve(strict=True)!=bwrap
+                or _binary_digest(codex)!=codex_hash or _binary_digest(bwrap)!=bwrap_hash):
+            raise ValueError("native executable changed")
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,RuntimeError,subprocess.SubprocessError):
+        result["reason"]="native_probe_failed_or_evidence_mismatch"
+        return result
+    result.update(status="PASS",codex_version=version,codex_binary_sha256=codex_hash,
+                  isolation_binary_sha256=bwrap_hash,synthetic_responses=5,
+                  native_turn_resume=True,native_question_answer=True,native_command_decline=True,
+                  native_file_boundary=True,
+                  schema_sha256={name:schema[name]["sha256"] for name in
+                                 ("ClientRequest","ServerRequest","ServerNotification")})
+    return result
+
+
+def probe(root, explicit_env=None, expected_sha=None, show_paths=False, exercise_native=False):
     if expected_sha is not None and not re.fullmatch(r"[a-f0-9]{40}", expected_sha):
         raise ValueError("expected SHA must be a full lowercase 40-character commit")
     root = absolute_path(root, Path.cwd())
@@ -236,6 +346,7 @@ def probe(root, explicit_env=None, expected_sha=None, show_paths=False):
     active = svc.get("ActiveState") == "active"
     consumer = find_consumer(pid) if active else None
     runtime_env = {}
+    runtime_path = None
     cwd = root
     service_root = None
     detected_env = None
@@ -249,11 +360,10 @@ def probe(root, explicit_env=None, expected_sha=None, show_paths=False):
             detected_env = absolute_path(raw_env_path, cwd) if raw_env_path else (
                 service_root / "mcp/secrets/feishu.env" if service_root else None
             )
-            runtime_env = {
-                key: value for key, value in (
-                    item.split("=", 1) for item in read_proc(proc_pid, "environ") if "=" in item
-                ) if key in ENV_KEYS and value
-            }
+            process_env=dict(item.split("=",1) for item in read_proc(proc_pid,"environ") if "=" in item)
+            runtime_path=process_env.get("PATH")
+            runtime_env={key:value for key,value in process_env.items() if key in ENV_KEYS and value}
+            del process_env
             runtime_verified = service_root is not None and detected_env is not None
         except (OSError, ValueError, RuntimeError):
             runtime_verified = False
@@ -514,6 +624,22 @@ def probe(root, explicit_env=None, expected_sha=None, show_paths=False):
         except (OSError, ValueError):
             result["state"]["spool_count_observed"] = None
 
+    if exercise_native:
+        if (expected_sha is None or valid_sha!=expected_sha or status is None or status.strip()
+                or has_symlink_component(root) or not result["config"]["env_parsed"]
+                or not result["config"]["policy_parsed"]
+                or not policy_contract["agent_intake_disabled"] or not policy_contract["agent_modes_all_empty"]):
+            result["native_reference"]={"status":"BLOCKED","reason":"exact_clean_checkout_and_disabled_model_policy_required",
+                                        "production_qualified":False,"model_called":False}
+        else:
+            effective_path=runtime_path if runtime_verified and runtime_path else os.environ.get("PATH","")
+            basis="observed_service_path" if runtime_verified and runtime_path else "operator_path_not_service_proof"
+            result["native_reference"]=native_observation(root,values,policy,effective_path,basis)
+        if result["native_reference"]["status"]!="PASS":
+            blockers.append("native_reference_qualification_not_passed")
+    else:
+        result["native_reference"]={"status":"NOT_RUN","production_qualified":False}
+
     after = service_observation()
     result["service"]["same_pid_and_state_during_observation"] = bool(
         svc and after and all(
@@ -526,6 +652,7 @@ def probe(root, explicit_env=None, expected_sha=None, show_paths=False):
         blockers.append("service_state_changed_or_unavailable")
     result["blockers_observed"] = blockers
     result["still_required"] = [
+        "target_native_reference_qualification_if_not_run",
         "freeze_all_writers", "check_pending_tasks_and_remote_effects",
         "paired_private_backup_and_restore", "offline_legacy_unify_if_required",
         "configuration_conversion", "single_service_cutover",
@@ -556,9 +683,11 @@ def main(argv=None):
         "--show-paths", action="store_true",
         help="local terminal only; paths may reveal private host layout",
     )
+    parser.add_argument("--exercise-native",action="store_true",
+                        help="isolated real CLI synthetic qualification; requires exact clean SHA and disabled model policy")
     args = parser.parse_args(argv)
     try:
-        result = probe(args.root, args.env_file, args.expected_sha, args.show_paths)
+        result = probe(args.root, args.env_file, args.expected_sha, args.show_paths,args.exercise_native)
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     except Exception as exc:
         # Keep exception messages private: paths, env contents and credentials
@@ -568,6 +697,8 @@ def main(argv=None):
             "error_type": type(exc).__name__, "cutover_proven": False,
         }))
         return 2
+    if args.exercise_native and result["native_reference"]["status"]!="PASS":
+        return 3
     return 0
 
 
