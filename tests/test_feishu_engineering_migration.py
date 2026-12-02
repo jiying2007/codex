@@ -226,6 +226,10 @@ class MigrationContractTest(unittest.TestCase):
         link.unlink()
         with self.assertRaisesRegex(MigrationRejected,"inside native home"):
             self.plan.backup(home/"archive")
+        # Make the recorded binding agree with the deliberately unsafe
+        # configured path, so the overlap guard itself is exercised.
+        with sqlite3.connect(str(self.db)) as db:
+            db.execute("UPDATE engineering_context_tasks SET codex_home=?",(str(self.root),))
         self.policy.write_text(json.dumps({"agent_codex_home":str(self.root)}))
         with self.assertRaisesRegex(MigrationRejected,"overlaps"):
             self.plan.inspect()
