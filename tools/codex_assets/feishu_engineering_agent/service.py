@@ -172,6 +172,8 @@ class LinkContextService:
 
             from .attachments import ensure_schema
             ensure_schema(db)
+            from .handoff import ensure_schema as ensure_handoff_schema
+            ensure_handoff_schema(db)
 
     def exists(self, event: InboundEvent, topic: str) -> bool:
         with self.store._connect() as db:
