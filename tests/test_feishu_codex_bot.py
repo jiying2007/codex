@@ -450,7 +450,7 @@ class FeishuCodexBotTest(unittest.TestCase):
         with store._connect() as db:
             remote = insert_legacy_task(db, "om_remote", f"agent:{os.getuid()}", "codex", "review")
         self.assertIsNone(store.agent_task_detail(remote, f"agent:{os.getuid()}"))
-        self.assertFalse(store.cancel_agent_queued(remote, f"agent:{os.getuid()}"))
+        self.assertEqual("missing",store.request_agent_cancel(remote,f"agent:{os.getuid()}",local_only=True))
         self.assertEqual("queued", store.task_status(remote))
 
     def test_worktree_strategy_requires_isolated_root(self) -> None:
