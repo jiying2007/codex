@@ -167,6 +167,7 @@ class RepositoryPolicy:
     github_required_workflows: Tuple[str, ...] = ()
     github_publish_enabled: bool = False
     document_read_urls: FrozenSet[str] = frozenset()
+    native_goal_token_budget: int = 0
 
     @property
     def edit_enabled(self) -> bool:
@@ -338,6 +339,11 @@ class BotConfig:
                 document_read_urls = frozenset(parse_document_url(url).url for url in raw_documents)
             except DocumentReadError:
                 raise FeishuCodexError(f"仓库 {alias} 文档授权链接无效") from None
+            from .feishu_engineering_agent.native_session import valid_goal_budget
+            goal_budget=item.get("native_goal_token_budget",0)
+            if type(goal_budget) is not int or (goal_budget!=0 and
+                    (not valid_goal_budget(goal_budget) or "edit" not in modes or not commit_raw)):
+                raise FeishuCodexError("native_goal_token_budget 必须为0或1000至200000；需要隔离编辑及受控提交")
             repositories[alias] = RepositoryPolicy(
                 alias=alias,
                 path=path,
@@ -355,6 +361,7 @@ class BotConfig:
                 github_required_workflows=github_required_workflows,
                 github_publish_enabled=github_publish_enabled,
                 document_read_urls=document_read_urls,
+                native_goal_token_budget=goal_budget,
             )
 
         default_repo = str(payload.get("default_repo", "")).strip()
@@ -621,7 +628,9 @@ def engineering_policy_digest(config: BotConfig, repository: RepositoryPolicy,
         ).hexdigest(),
         codex_bin=config.codex_bin,
         budget_policy=(config.agent_budget_backend, config.agent_budget_max_usd,
-                       config.agent_budget_key_alias, config.agent_model),
+                       config.agent_budget_key_alias, config.agent_model) + (
+                           ("native_goal_token_budget="+str(repository.native_goal_token_budget),)
+                           if repository.native_goal_token_budget else ()),
         isolation_bin=str(config.isolation_bin),
         deny_push_hooks_path=str(config.deny_push_hooks_path),
         deny_read_paths=(str(path) for path in config.deny_read_paths),
@@ -1786,17 +1795,25 @@ class CodexRunner:
         dedicated = True
         self.config.validate_agent_runtime()
         from .feishu_engineering_agent.budget import BudgetError
-        from .feishu_engineering_agent.native_session import native_server_args
-        try:
-            codex_arguments = native_server_args(self.config)
-        except BudgetError:
-            raise FeishuCodexError("独立计费模型和预算未配置，禁止启动模型") from None
+        from .feishu_engineering_agent.native_session import native_server_args,valid_goal_budget
         repository = self.config.repository(job.repository)
         if job.mode not in repository.allowed_modes or job.mode not in repository.agent_allowed_modes:
             raise FeishuCodexError("Agent 运行模式未获仓库授权")
         if job.mode == "edit" and (repository.edit_strategy != "worktree" or not repository.commit_enabled):
             raise FeishuCodexError("Agent 修改必须使用可提交的 worktree 隔离")
         state = StateStore(self.config.state_db)
+        with state._connect() as db:
+            goal=db.execute("SELECT token_budget,objective_sha256 FROM engineering_native_goals WHERE task_id=?",(job.task_id,)).fetchone()
+            remote_goal=db.execute("SELECT 1 FROM engineering_context_tasks WHERE task_id=?",(job.task_id,)).fetchone() if goal is not None else None
+        goal_budget=goal["token_budget"] if goal is not None else 0
+        if goal is not None and (not persistent_session or remote_goal is None or resume_target is not None
+                or job.mode!="edit" or goal["objective_sha256"] or not valid_goal_budget(goal_budget)
+                or repository.native_goal_token_budget!=goal_budget):
+            raise FeishuCodexError("原生 Goal 未取得明确持久准入或预算发生变化")
+        try:
+            codex_arguments=native_server_args(self.config,goal_token_budget=goal_budget)
+        except BudgetError:
+            raise FeishuCodexError("独立计费模型和预算未配置，禁止启动模型") from None
         from .feishu_engineering_agent.attachments import AttachmentStore, AttachmentError
         try:
             mounts = AttachmentStore(state).task_mounts(job.task_id, job.repository)
@@ -1847,7 +1864,7 @@ class CodexRunner:
         if state.cancel_requested(job.task_id):
             raise TaskCanceled("任务在模型启动前已取消")
         before = self._observe_budget(job.task_id, "before")
-        codex_arguments = native_server_args(self.config, before["session_id"])
+        codex_arguments = native_server_args(self.config, before["session_id"],goal_token_budget=goal_budget)
         command = self._isolated_command(working_directory, codex_arguments,
             dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
         if state.cancel_requested(job.task_id):
@@ -1905,25 +1922,63 @@ class CodexRunner:
                             return False
                         db.execute("INSERT INTO engineering_native_turns(task_id,generation,thread_id,accounting_id,status) VALUES (?,?,?,?,'intent')",
                                    (job.task_id,rpc.generation,binding.thread_id,before["session_id"]))
+                        if goal_budget and db.execute("UPDATE engineering_native_goals SET objective_sha256=? "
+                              "WHERE task_id=? AND token_budget=? AND objective_sha256=''",
+                              (hashlib.sha256(prompt.encode()).hexdigest(),job.task_id,goal_budget)).rowcount!=1:
+                            raise NativeTurnError("goal_admission_changed")
                     intent_written = True
                     return True
                 def record_started(thread_id, turn_id):
                     # Only a matching native turn/started event establishes
                     # the durable active turn. No model text can set identity.
                     with state._connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        if goal_budget:
+                            seq=db.execute("SELECT COUNT(*) FROM engineering_native_goal_turns WHERE task_id=?",(job.task_id,)).fetchone()[0]
+                            previous=db.execute("SELECT turn_id,status FROM engineering_native_goal_turns WHERE task_id=? ORDER BY sequence DESC LIMIT 1",(job.task_id,)).fetchone()
+                            if previous is not None and previous["status"]!="completed":
+                                raise CodexOutcomeUnknown("原生 Goal 前一回合没有完成回执")
+                            db.execute("INSERT INTO engineering_native_goal_turns VALUES (?,?,?,'intent')",
+                                       (job.task_id,seq+1,turn_id))
+                            prior=previous["turn_id"] if previous is not None else ""
+                        else:
+                            prior=""
                         if db.execute("UPDATE engineering_native_turns SET turn_id=? "
-                                      "WHERE task_id=? AND generation=? AND thread_id=? AND turn_id='' AND status='intent'",
-                                      (turn_id,job.task_id,rpc.generation,thread_id)).rowcount != 1:
+                                      "WHERE task_id=? AND generation=? AND thread_id=? AND turn_id=? AND status='intent'",
+                                      (turn_id,job.task_id,rpc.generation,thread_id,prior)).rowcount != 1:
                             raise CodexOutcomeUnknown("原生启动回执持久化冲突")
                     if attached:
                         self.interactions.started(job.task_id,thread_id,turn_id)
+                    if goal_budget:
+                        # Observations are not a hard cap; the dedicated gateway
+                        # must enforce the externally qualified request budget.
+                        from .feishu_engineering_agent.budget import observe_budget,validate_observation_binding
+                        validate_observation_binding(before,observe_budget(self.config,"before"))
+                        if state.cancel_requested(job.task_id):
+                            raise NativeTurnError("goal_stop_requested")
+                def record_goal(observed):
+                    with state._connect() as db:
+                        if db.execute("UPDATE engineering_native_goals SET observed_status=?,tokens_used=?,seconds_used=? "
+                                      "WHERE task_id=? AND token_budget=? AND objective_sha256=? AND tokens_used<=? AND seconds_used<=?",
+                                      (observed["status"],observed["tokensUsed"],observed["timeUsedSeconds"],job.task_id,goal_budget,
+                                       hashlib.sha256(prompt.encode()).hexdigest(),observed["tokensUsed"],observed["timeUsedSeconds"])).rowcount!=1:
+                            raise NativeTurnError("goal_receipt_identity_changed")
+                def record_goal_turn(thread_id,turn_id,status):
+                    if thread_id!=binding.thread_id:
+                        raise NativeTurnError("goal_turn_thread_changed")
+                    with state._connect() as db:
+                        if db.execute("UPDATE engineering_native_goal_turns SET status=? WHERE task_id=? AND turn_id=? AND status='intent'",
+                                      (status,job.task_id,turn_id)).rowcount!=1:
+                            raise NativeTurnError("goal_terminal_receipt_changed")
+                goal_callbacks=({"goal_token_budget":goal_budget,"on_goal":record_goal,
+                                 "on_completed":record_goal_turn} if goal_budget else {})
                 receipt = session.run_turn(
                     prompt, authorize=authorize, on_started=record_started,
                     on_request=(lambda token, params: self.interactions.register(job.task_id,token,params))
                                if attached else (lambda *_: False),
                     on_resolved=(lambda request_id: self.interactions.resolved(job.task_id,rpc.generation,request_id))
                                 if attached else None,
-                    timeout=self.config.codex_timeout_sec,
+                    timeout=self.config.codex_timeout_sec,**goal_callbacks,
                 )
                 session.release_thread()
                 rpc.close()
@@ -1958,6 +2013,10 @@ class CodexRunner:
                     or receipt.thread_id != binding.thread_id):
                 raise CodexOutcomeUnknown("原生回合或正常退出回执未核实，禁止自动重放")
             with state._connect() as db:
+                if goal_budget and receipt.status=="completed":
+                    verified=db.execute("SELECT 1 FROM engineering_native_goals WHERE task_id=? AND observed_status='complete'",(job.task_id,)).fetchone()
+                    if not verified or db.execute("SELECT 1 FROM engineering_native_goal_turns WHERE task_id=? AND status!='completed'",(job.task_id,)).fetchone():
+                        raise CodexOutcomeUnknown("原生 Goal 完成状态或子回合回执不符")
                 if db.execute("UPDATE engineering_native_turns SET status=? "
                               "WHERE task_id=? AND generation=? AND thread_id=? AND turn_id=? AND status='intent'",
                               (receipt.status,job.task_id,session.connection.generation,
@@ -2013,6 +2072,7 @@ class CodexRunner:
                     with state._connect() as db:
                         db.execute("UPDATE engineering_native_turns SET status='unknown' WHERE task_id=? AND status='intent'",
                                    (job.task_id,))
+                        db.execute("UPDATE engineering_native_goal_turns SET status='unknown' WHERE task_id=? AND status='intent'",(job.task_id,))
             finally:
                 with self._lock:
                     self._running.pop(job.task_id, None)
@@ -2780,6 +2840,7 @@ class FeishuCodexBot:
             "/repo <别名> 选择话题仓库；各仓保持独立会话与工作区\n"
             "/status 查看话题任务；/result 重取本话题结果；/cancel 精确取消当前仓库任务\n"
             "发送日志、文件或图片后，在同一话题下达研发要求；/files 查看附件，/file <ID> 在单聊重取附件。\n"
+            "/goal <具体目标> 在新话题启动已获仓库授权的有界原生持续研发（默认关闭）。\n"
             "/handoff <任务ID> 在原单聊话题授权一次性本机摘要交接。\n"
             "/sessions 查看自己的研发会话；/pending 查看当前原生确认；/answer <ID> <JSON> 回答问题；/deny <ID> 拒绝权限请求；/steer <任务ID> <要求> 运行中干预。\n"
             "检查交付 / 检查联合交付：只读核对精确提交、PR 和必需 CI\n"
