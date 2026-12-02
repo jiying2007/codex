@@ -47,6 +47,9 @@ def intent_for(body: str) -> Tuple[str, str]:
         text = text.replace(url, "")
     text = _REPO.sub("", text, count=1).strip()
     text = re.sub(r"\A(?:请帮我|麻烦帮我|帮我|请|麻烦|帮忙)\s*", "", text, count=1)
+    goal = re.fullmatch(r"/goal\s+(.+)",text,re.S)
+    if goal and goal.group(1).strip():
+        return "goal",goal.group(1).strip()
     explicit = re.match(r"\Amode=(explain|review|edit)(?=\s|\Z)", text)
     if explicit:
         return explicit.group(1), text[explicit.end():].strip()
@@ -212,7 +215,7 @@ class LinkContextService:
         control = body.lower() in _CONTROL or publication is not None
         match = _REPO.match(body)
         explicit = match.group(1).lower() if match else ""
-        if body.startswith("/") and not control and not (match and body.startswith("/repo ") and match.end() == len(body)):
+        if body.startswith("/") and not control and not re.fullmatch(r"/goal\s+\S[\s\S]*",body) and not (match and body.startswith("/repo ") and match.end() == len(body)):
             raise IntakeRejected("unknown control in engineering topic")
         incoming = parse_sources(body)
         intent, scope_text = intent_for(body)
@@ -222,7 +225,7 @@ class LinkContextService:
             intent = ""
             if not scope_text:
                 raise IntakeRejected("shared context requires concrete text")
-        if control or body.startswith("/"):
+        if control or (body.startswith("/") and intent!="goal"):
             intent = ""
         with self.store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -352,7 +355,7 @@ class LinkContextService:
                     lines.append("最近执行："+task["repository"]+" #"+str(task["id"])+" "+task["mode"]+" "+task["status"])
             lines.append("可用 /repo 切换已授权仓库；共享上下文：<接口或联调事实> 供同事项各仓使用；/cancel 仅取消当前仓库；检查联合交付核验多仓精确版本。")
             result = IntakeResult(True, "\n".join(lines), cid, repo, intent, scope_text, topic)
-            if admit is not None and intent in ("explain", "review", "edit", "resume"):
+            if admit is not None and intent in ("explain", "review", "edit", "resume", "goal"):
                 from ..feishu_codex_bot import FeishuCodexError
                 try:
                     reply = admit(event, result, connection=db)
