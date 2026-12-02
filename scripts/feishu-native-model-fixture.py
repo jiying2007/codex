@@ -22,18 +22,24 @@ SECOND_OUTPUT = "FEISHU_REFERENCE_SECOND_OUTPUT"
 INTERACTION_INPUT = "FEISHU_REFERENCE_INTERACTION_INPUT"
 INTERACTION_OUTPUT = "FEISHU_REFERENCE_INTERACTION_OUTPUT"
 ANSWER = "Option A"
+GOAL_INPUT = "FEISHU_REFERENCE_GOAL_INPUT"
+GOAL_OUTPUT = "FEISHU_REFERENCE_GOAL_OUTPUT"
 ACCOUNTING = {"first":"018f0000-0000-4000-8000-000000000021",
               "second":"018f0000-0000-4000-8000-000000000022",
-              "interaction":"018f0000-0000-4000-8000-000000000023"}
+              "interaction":"018f0000-0000-4000-8000-000000000023",
+              "goal":"018f0000-0000-4000-8000-000000000024"}
 
 
 def expected_requests(stage):
-    return 3 if stage=="interaction" else 1
+    return 3 if stage in ("interaction","goal") else 1
 
 
 def sse_output(stage, request_number):
     response_id = "resp_feishu_reference_" + stage + "_" + str(request_number)
-    if stage=="interaction" and request_number<3:
+    if stage=="goal" and request_number==2:
+        item={"type":"function_call","call_id":"reference-goal-complete","name":"update_goal",
+              "arguments":json.dumps({"status":"complete"})}
+    elif stage=="interaction" and request_number<3:
         if request_number==1:
             name="request_user_input"
             arguments={"questions":[{"id":"route","header":"Reference choice",
@@ -50,15 +56,19 @@ def sse_output(stage, request_number):
             call_id="reference-decline"
         item={"type":"function_call","call_id":call_id,"name":name,"arguments":json.dumps(arguments)}
     else:
-        output={"first":FIRST_OUTPUT,"second":SECOND_OUTPUT,"interaction":INTERACTION_OUTPUT}[stage]
-        item={"type":"message","role":"assistant","id":"msg_"+stage,
+        output={"first":FIRST_OUTPUT,"second":SECOND_OUTPUT,"interaction":INTERACTION_OUTPUT,
+                "goal":GOAL_OUTPUT if request_number==3 else "Reference goal made measurable progress."}[stage]
+        item={"type":"message","role":"assistant","id":"msg_"+stage+"_"+str(request_number),
               "content":[{"type":"output_text","text":output}]}
+        if stage=="goal":
+            item["phase"]="final_answer"
     events = [
         {"type":"response.created","response":{"id":response_id}},
         {"type":"response.output_item.done","item":item},
         {"type":"response.completed","response":{"id":response_id,"usage":{
-            "input_tokens":0,"input_tokens_details":None,"output_tokens":0,
-            "output_tokens_details":None,"total_tokens":0}}},
+            "input_tokens":10 if stage=="goal" else 0,"input_tokens_details":None,
+            "output_tokens":10 if stage=="goal" else 0,
+            "output_tokens_details":None,"total_tokens":20 if stage=="goal" else 0}}},
     ]
     return "".join("event: "+e["type"]+"\ndata: "+json.dumps(e)+"\n\n" for e in events).encode()
 
@@ -72,6 +82,8 @@ def main():
     observation = {"requests":0,"verified_requests":0,"header_verified":False,"history_verified":False}
     if stage=="interaction":
         observation.update(question_tool_advertised=False,answer_observed=False,decline_observed=False)
+    if stage=="goal":
+        observation.update(goal_tool_advertised=False,goal_completion_output=False)
     class Gateway(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
@@ -100,7 +112,7 @@ def main():
                     return
                 # Inspect only the synthetic marker text, never store prompt data.
                 serialized = json.dumps(items,ensure_ascii=True)
-                current = {"first":FIRST_INPUT,"second":SECOND_INPUT,"interaction":INTERACTION_INPUT}[stage]
+                current = {"first":FIRST_INPUT,"second":SECOND_INPUT,"interaction":INTERACTION_INPUT,"goal":GOAL_INPUT}[stage]
                 if current not in serialized:
                     self.send_error(400)
                     return
@@ -129,6 +141,19 @@ def main():
                             self.send_error(400)
                             return
                         observation["decline_observed"]=True
+                if stage=="goal":
+                    if number==2:
+                        if not any(isinstance(tool,dict) and tool.get("name")=="update_goal" for tool in request.get("tools",[])):
+                            self.send_error(400)
+                            return
+                        observation["goal_tool_advertised"]=True
+                    if number==3:
+                        if not any(isinstance(item,dict) and item.get("type")=="function_call_output"
+                                   and item.get("call_id")=="reference-goal-complete"
+                                   for item in items):
+                            self.send_error(400)
+                            return
+                        observation["goal_completion_output"]=True
                 observation["verified_requests"]+=1
                 body = sse_output(stage,number)
                 self.send_response(200)
@@ -160,6 +185,8 @@ def main():
         expected.update(question_tool_advertised=True,answer_observed=True,decline_observed=True)
         if Path("/work/forbidden-approval-marker").exists():
             return 1
+    if stage=="goal":
+        expected.update(goal_tool_advertised=True,goal_completion_output=True)
     if process.returncode or observation != expected:
         return 1
     return 0

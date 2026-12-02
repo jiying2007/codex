@@ -1078,6 +1078,92 @@ class FeishuCodexBotTest(unittest.TestCase):
         self.assertNotIn(cfg.agent_openai_api_key,payload)
         self.assertIn("[redacted]",payload)
 
+    def test_explicit_native_goal_admission_and_multi_turn_delivery(self):
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        hooks=self.tmp/"hooks-goal"
+        hooks.mkdir()
+        (hooks/"pre-push").write_text("#!/bin/sh\nexit 1\n")
+        (hooks/"pre-push").chmod(0o755)
+        self.policy["deny_push_hooks_path"]=str(hooks)
+        worktrees=self.tmp.parent/(self.tmp.name+"-goal-worktrees")
+        self.addCleanup(lambda:__import__("shutil").rmtree(worktrees,ignore_errors=True))
+        self.policy["repositories"]["codex"].update(
+            allowed_modes=["explain","review","edit"],edit_strategy="worktree",
+            worktree_root=str(worktrees),commit_enabled=True,native_goal_token_budget=2000,
+            native_goal_gateway_evidence_sha256=hashlib.sha256(b"synthetic qualification only").hexdigest(),
+            verification_commands=[["git","diff","--check"]])
+        cfg=self.agent_config()
+        store=feishu_codex_bot.StateStore(cfg.state_db)
+        transport=mock.Mock()
+        runner=feishu_codex_bot.CodexRunner(cfg)
+        runner.worktrees=mock.Mock()
+        bot=feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        for index,case in enumerate(("goal","goal_budget")):
+            task=self.event(message_id="om_goal_"+str(index),text="/goal 具体回归目标")
+            task.header=types.SimpleNamespace(tenant_key="tenant")
+            task.event.message.chat_type="p2p"
+            bot.on_message(task)
+            self.assertEqual(1,len(store.pending()))
+            task_id=store.pending()[0]["id"]
+            job=bot._decode_job(bot.spool.get(task_id),store.queued_task(task_id))
+            with store._connect() as db:
+                admitted=db.execute("SELECT * FROM engineering_native_goals WHERE task_id=?",(task_id,)).fetchone()
+                self.assertEqual(2000,admitted["token_budget"])
+                self.assertEqual("",admitted["objective_sha256"])
+            self.assertTrue(store.claim_queued(task_id))
+            working=worktrees/("task-"+str(task_id))
+            working.mkdir(parents=True)
+            runner.worktrees.prepare.return_value=(working,"codex/feishu-"+str(task_id))
+            runner.worktrees.snapshot.return_value="fixture-before"
+            runner.worktrees.verify_and_commit.return_value="a"*40
+            runner.worktrees.verify_and_commit.reset_mock()
+            with native_process_fixture(self,mode="workspace-write",answer="完成目标",case=case) as (popen,processes):
+                if case=="goal":
+                    result=runner.run(job,persistent_session=True)
+                    self.assertEqual("a"*40,result.commit_hash)
+                    self.assertIn("完成目标",result.text)
+                    bot._engineering_executor.finish(job,result,None)
+                    store.complete_with_output(task_id,result.text)
+                    runner.worktrees.verify_and_commit.assert_called_once()
+                else:
+                    with self.assertRaises(feishu_codex_bot.CodexOutcomeUnknown):
+                        runner.run(job,persistent_session=True)
+                    store.finish_unsuccessful(task_id,"unknown","GoalBudgetLimited")
+                    runner.worktrees.verify_and_commit.assert_not_called()
+                self.assertIn("features.goals=true",popen.call_args.args[0])
+                self.assertIn("goals.max_goal_token_budget=2000",popen.call_args.args[0])
+                self.assertEqual(1,popen.call_count)
+            self.assertEqual(0,processes[0].returncode)
+            with store._connect() as db:
+                receipt=db.execute("SELECT * FROM engineering_native_goals WHERE task_id=?",(task_id,)).fetchone()
+                self.assertEqual("complete" if case=="goal" else "budgetLimited",receipt["observed_status"])
+                self.assertEqual(64,len(receipt["objective_sha256"]))
+                turns=db.execute("SELECT * FROM engineering_native_goal_turns WHERE task_id=? ORDER BY sequence",(task_id,)).fetchall()
+                self.assertEqual(2 if case=="goal" else 1,len(turns))
+                self.assertTrue(all(turn["status"]=="completed" for turn in turns))
+                parent=db.execute("SELECT turn_id,status FROM engineering_native_turns WHERE task_id=?",(task_id,)).fetchone()
+                self.assertEqual(turns[-1]["turn_id"],parent["turn_id"])
+                self.assertEqual("completed" if case=="goal" else "failed",parent["status"])
+
+    def test_native_goal_is_explicitly_opt_in_and_requires_edit_policy(self):
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        cfg=self.agent_config()
+        store=feishu_codex_bot.StateStore(cfg.state_db)
+        transport,runner=mock.Mock(),mock.Mock()
+        bot=feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        task=self.event(message_id="om_goal_disabled",text="/goal 具体回归目标")
+        task.header=types.SimpleNamespace(tenant_key="tenant")
+        task.event.message.chat_type="p2p"
+        bot.on_message(task)
+        self.assertFalse(store.pending())
+        self.assertIn("未启用","".join(call.args[1] for call in transport.send_text.call_args_list))
+        runner.run.assert_not_called()
+        for bad in (True,999,200001,"2000",2000):
+            self.policy["repositories"]["codex"]["native_goal_token_budget"]=bad
+            self.write_policy()
+            with self.assertRaisesRegex(feishu_codex_bot.FeishuCodexError,"native_goal_token_budget"):
+                self.config()
+
     def test_agent_intake_rejects_in_place_edit_before_execution(self) -> None:
         self.policy["repositories"]["codex"].update(
             {

@@ -47,6 +47,38 @@ if case in ("unsafe", "no_turn", "resume"):
     assert not sys.stdin.readline()
     sys.exit(0)
 req = read()
+if case in ("goal_pause","goal_drift"):
+    assert req["method"]=="thread/goal/set"
+    assert req["params"]=={"threadId":tid,"objective":"fixture task","tokenBudget":2000,
+                           "status":"active","origin":"user"}
+    goal={"threadId":tid,"objective":"fixture task","tokenBudget":2000,
+          "tokensUsed":0,"timeUsedSeconds":0,"status":"active"}
+    reply(req,{"goal":goal})
+    event("thread/goal/updated",threadId=tid,turnId=None,goal=goal)
+    event("turn/started",threadId=tid,turn={"id":turn,"status":"inProgress","items":[]})
+    if case=="goal_drift":
+        goal=dict(goal,objective="changed without permission")
+        event("thread/goal/updated",threadId=tid,turnId=turn,goal=goal)
+    else:
+        control=read()
+        assert control["method"]=="thread/goal/set"
+        assert control["params"]=={"threadId":tid,"status":"paused","origin":"user"}
+        goal=dict(goal,status="paused",tokensUsed=10,timeUsedSeconds=1)
+        reply(control,{"goal":goal})
+        event("thread/goal/updated",threadId=tid,turnId=turn,goal=goal)
+        control=read()
+        assert control["method"]=="turn/interrupt"
+        assert control["params"]=={"threadId":tid,"turnId":turn}
+        reply(control,{})
+        event("turn/completed",threadId=tid,turn={"id":turn,"status":"interrupted","items":[],"error":None})
+        control=read()
+        assert control["method"]=="thread/goal/get"
+        reply(control,{"goal":goal})
+        control=read()
+        assert control["method"]=="thread/read"
+        reply(control,{"thread":{"id":tid,"status":{"type":"idle"}}})
+    assert not sys.stdin.readline()
+    sys.exit(0)
 assert req["method"] == "turn/start"
 assert req["params"]["threadId"] == tid
 assert req["params"]["input"] == [{"type": "text", "text": "fixture task", "text_elements": []}]
@@ -228,6 +260,35 @@ class NativeSessionTests(unittest.TestCase):
                                          on_started=lambda thread,turn:seen.append((thread,turn)),timeout=3)
                 self.assertEqual([(THREAD,TURN)],seen)
                 self.assertEqual(TURN,receipt.turn_id)
+
+    def test_goal_pause_precedes_exact_active_turn_interrupt(self):
+        import threading
+        with session("goal_pause") as value,ThreadPoolExecutor(max_workers=1) as pool:
+            bind(value)
+            started=threading.Event()
+            receipts=[]
+            goals=[]
+            pending=pool.submit(value.run_turn,"fixture task",authorize=lambda _:True,on_request=lambda *_:False,
+                                goal_token_budget=2000,on_started=lambda *_:started.set(),
+                                on_goal=goals.append,on_completed=lambda *args:receipts.append(args),timeout=5)
+            self.assertTrue(started.wait(2))
+            with self.assertRaisesRegex(NativeTurnError,"control_not_authorized"):
+                value.interrupt(authorize=lambda *_:False,timeout=2)
+            value.interrupt(authorize=lambda t,u,op:(t,u,op)==(THREAD,TURN,"interrupt"),timeout=2)
+            receipt=pending.result(timeout=5)
+            self.assertEqual("interrupted",receipt.status)
+            self.assertEqual([(THREAD,TURN,"interrupted")],receipts)
+            self.assertEqual("paused",goals[-1]["status"])
+
+    def test_native_goal_objective_drift_fails_closed(self):
+        with session("goal_drift") as value:
+            bind(value)
+            with self.assertRaisesRegex(NativeTurnError,"goal_identity_or_budget_changed"):
+                value.run_turn("fixture task",authorize=lambda _:True,on_request=lambda *_:False,
+                    goal_token_budget=2000,on_started=lambda *_:None,on_goal=lambda *_:None,
+                    on_completed=lambda *_:None,timeout=3)
+            with self.assertRaisesRegex(NativeTurnError,"thread_release_while_running"):
+                value.release_thread()
 
     def test_interrupt_uses_exact_active_turn(self):
         with session("interrupt") as value, ThreadPoolExecutor(max_workers=1) as pool:

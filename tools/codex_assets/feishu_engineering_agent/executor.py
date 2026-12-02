@@ -77,6 +77,15 @@ class EngineeringExecutor:
         if latest and latest["status"] in ("queued","running","unknown"):
             raise FeishuCodexError("当前事项存在排队、运行或未知结果；先查询/核对，不重复启动。")
         mode = result.intent
+        goal_budget=0
+        if mode=="goal":
+            from .native_session import valid_goal_budget
+            goal_budget=self.config.repository(result.repo).native_goal_token_budget
+            if not valid_goal_budget(goal_budget):
+                raise FeishuCodexError("当前仓库未启用经现场独立预算资格验证的原生 Goal；未启动模型。")
+            if latest is not None or not result.scope_text.strip():
+                raise FeishuCodexError("原生 Goal 必须在没有执行历史的新话题给出明确目标；不猜测恢复旧目标。")
+            mode="edit"
         if mode == "resume":
             if not latest or latest["status"] != "completed":
                 raise FeishuCodexError("当前话题没有已成功的原生研发会话，不能猜测恢复。")
@@ -165,7 +174,7 @@ class EngineeringExecutor:
                 if hashlib.sha256(saved["body"].encode("utf-8")).hexdigest()!=saved["body_sha256"]:
                     raise FeishuCodexError("上一模式结果摘要不符，未启动模型")
                 handoff=saved["body"][:2000]
-        title = {"explain":"只读分析","review":"只读审查","edit":"隔离开发"}[mode]
+        title = "有界原生持续研发" if goal_budget else {"explain":"只读分析","review":"只读审查","edit":"隔离开发"}[mode]
         task = title + "当前研发事项。"
         if previous:
             task += " 继续精确关联的上一原生会话。"
@@ -190,6 +199,8 @@ class EngineeringExecutor:
                    "policy_sha256":policy,"sources_sha256":source_digest(docs),
                    "previous_task_id":previous,"latest_task_id":latest["task_id"] if latest else 0}
         def publish(task_id):
+            if goal_budget:
+                connection.execute("INSERT INTO engineering_native_goals(task_id,token_budget) VALUES (?,?)",(task_id,goal_budget))
             bind_inputs(connection, task_id, attachments)
             job = BotJob(task_id,event.event_id,event.chat,sender,"task",result.repo,mode,task,docs)
             self.spool.put(task_id,dataclasses.asdict(job))
@@ -214,6 +225,11 @@ class EngineeringExecutor:
                        for source in job.sources)
                 or self._policy(job.repository,job.mode,row["actor"],row["chat"])!=row["policy_sha256"]):
             raise FeishuCodexError("远程研发输入、来源或授权已改变")
+        with self.store._connect() as db:
+            goal=db.execute("SELECT token_budget,objective_sha256 FROM engineering_native_goals WHERE task_id=?",(job.task_id,)).fetchone()
+        if goal is not None and (job.mode!="edit" or row["previous_task_id"] or goal["objective_sha256"]
+                or goal["token_budget"]!=self.config.repository(job.repository).native_goal_token_budget):
+            raise FeishuCodexError("原生 Goal 准入预算或执行身份已变化")
         return row
 
     def resume_target(self, job):

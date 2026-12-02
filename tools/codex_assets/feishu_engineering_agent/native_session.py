@@ -1,4 +1,4 @@
-"""Native single-thread, single-turn controller for an isolated accounting unit.
+"""Native single-thread controller for an isolated accounting unit.
 
 The caller owns subprocess isolation, billing admission, authenticated interaction
 routing and durable effects. No automatic approval or retry is performed here.
@@ -25,22 +25,30 @@ REQUEST_METHODS = frozenset((
 MAX_TEXT = 48000
 MAX_RESULT_TEXT = 12000
 INTERACTION_TIMEOUT_SEC = 300
+MAX_GOAL_TURNS = 32
+MIN_GOAL_TOKENS = 1000
+MAX_GOAL_TOKENS = 200000
+GOAL_STATUSES = frozenset(('active','paused','blocked','usageLimited','budgetLimited','complete'))
 
 
-def native_server_args(config, accounting_id=None):
+def valid_goal_budget(value):
+    return type(value) is int and MIN_GOAL_TOKENS<=value<=MAX_GOAL_TOKENS
+
+
+def native_server_args(config, accounting_id=None, *, goal_token_budget=0):
     """One production and qualification command constructor, no exec fallback."""
     from .budget import provider_overrides, provider_session_overrides
     args = provider_overrides(config)
     if accounting_id is not None:
         args.extend(provider_session_overrides(accounting_id))
-    return args + [
+    if goal_token_budget and not valid_goal_budget(goal_token_budget):
+        raise NativeTurnError("invalid_goal_token_budget")
+    goal_args = ["-c", "features.goals=true", "-c", "goals.max_goal_token_budget="+str(goal_token_budget)] if goal_token_budget else ["-c", "features.goals=false"]
+    return args + goal_args + [
         "-c", 'approval_policy="on-request"',
         "-c", 'sandbox_workspace_write.network_access=false',
-        # Default-mode user input must be an explicitly available native
-        # tool. Autonomous Goal continuation is not admitted by this
-        # single-turn accounting controller until separately qualified.
+        # Default-mode user questions remain explicit native interactions.
         "-c", 'features.default_mode_request_user_input=true',
-        "-c", 'features.goals=false',
         # include_only is a filter, not an environment source. The native
         # Linux sandbox launcher needs a real PATH to find system Bubblewrap.
         # Do not inherit the server's dedicated provider credential.
@@ -101,6 +109,8 @@ class NativeSession:
         self._requests = {}
         self._request_deadlines = {}
         self._terminal_verified = False
+        self._goal_running = False
+        self._goal_stop_requested = False
 
     def _call(self, method, params, timeout):
         return self.connection.call(method, params, request_id=uuid.uuid4().hex, timeout=timeout)
@@ -195,9 +205,25 @@ class NativeSession:
             raise NativeTurnError("steer_receipt_mismatch")
 
     def interrupt(self, *, authorize, timeout=15):
-        thread_id, turn_id = self._target()
+        with self._lock:
+            goal_running = self._goal_running
+            if goal_running:
+                thread_id,turn_id = self.binding.thread_id,self._active_turn
+            else:
+                thread_id,turn_id = self._target()
         if authorize(thread_id, turn_id, "interrupt") is not True:
             raise NativeTurnError("control_not_authorized")
+        if goal_running:
+            with self._lock:
+                self._goal_stop_requested=True
+            paused=self._call("thread/goal/set",{"threadId":thread_id,"status":"paused","origin":"user"},timeout)
+            value=paused.get("goal") if isinstance(paused,dict) else None
+            if not isinstance(value,dict) or value.get("threadId")!=thread_id or value.get("status")!="paused":
+                raise NativeTurnError("goal_pause_receipt_invalid")
+            with self._lock:
+                turn_id=self._active_turn
+            if not turn_id:
+                return
         result = self._call("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout)
         if not isinstance(result, dict):
             raise NativeTurnError("interrupt_receipt_invalid")
@@ -221,8 +247,9 @@ class NativeSession:
         self.connection.respond(token, result, timeout=timeout)
 
     def run_turn(self, text, *, authorize, on_request, on_resolved=None, on_started=None,
-                 timeout=900, interaction_timeout=INTERACTION_TIMEOUT_SEC):
-        """Run exactly one paid turn; callbacks must be bounded and nonblocking.
+                 timeout=900, interaction_timeout=INTERACTION_TIMEOUT_SEC,
+                 goal_token_budget=0,on_goal=None,on_completed=None):
+        """Run one turn or one explicitly admitted native Goal accounting unit.
 
         on_request(token, params) registers a pending interaction, not an
         approval. The authenticated control path may call respond/steer/
@@ -231,12 +258,17 @@ class NativeSession:
         if (type(interaction_timeout) not in (int, float) or not 0 < interaction_timeout <= INTERACTION_TIMEOUT_SEC):
             raise NativeTurnError("invalid_interaction_timeout")
         payload = _input(text)
+        goal_mode=goal_token_budget!=0
+        if goal_mode and (not valid_goal_budget(goal_token_budget) or not all(
+                callable(x) for x in (on_goal,on_started,on_completed))):
+            raise NativeTurnError("invalid_goal_admission_callbacks")
         with self._lock:
             if self.binding is None or self._used or self._finished:
                 raise NativeTurnError("invalid_turn_start_state")
             if authorize(self.binding) is not True:
                 raise NativeTurnError("turn_not_authorized")
             self._used = True
+            self._goal_running=goal_mode
         deadline = time.monotonic() + timeout
         started = False
         acknowledged = False
@@ -245,24 +277,73 @@ class NativeSession:
         final_text = ""
         fallback_text = ""
         thread_id = self.binding.thread_id
+        goal_state=None
+        last_turn=""
+        last_status=None
+        seen_turns=set()
+        def checked_goal(value):
+            if (not isinstance(value,dict) or value.get("threadId")!=thread_id
+                    or value.get("objective")!=text or type(value.get("tokenBudget")) is not int
+                    or value["tokenBudget"]!=goal_token_budget or value.get("status") not in GOAL_STATUSES
+                    or any(type(value.get(k)) is not int or value[k]<0 for k in ("tokensUsed","timeUsedSeconds"))):
+                raise NativeTurnError("goal_identity_or_budget_changed")
+            if value["status"]=="active" and value["tokensUsed"]>=goal_token_budget:
+                raise NativeTurnError("goal_active_after_token_limit")
+            return value
         # The start response and notifications may interleave. Only an exact
         # turn/started notification or exact start response establishes identity.
         # A server request can never establish its own authority.
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
-                launch = pool.submit(self._call, "turn/start",
-                                     {"threadId": thread_id, "input": payload},
-                                     min(timeout, 30))
+                method="thread/goal/set" if goal_mode else "turn/start"
+                params=({"threadId":thread_id,"objective":text,"tokenBudget":goal_token_budget,
+                         "status":"active","origin":"user"} if goal_mode else
+                        {"threadId":thread_id,"input":payload})
+                launch = pool.submit(self._call,method,params,min(timeout,30))
                 while True:
                     if not acknowledged and launch.done():
                         response = launch.result()
-                        turn = response.get("turn") if isinstance(response, dict) else None
-                        if not isinstance(turn, dict) or turn.get("status") not in ("inProgress", "completed", "failed", "interrupted"):
-                            raise NativeTurnError("invalid_turn_start_receipt")
-                        self._set_turn(turn.get("id"))
-                        ack_status = turn["status"]
+                        if goal_mode:
+                            ack=checked_goal(response.get("goal") if isinstance(response,dict) else None)
+                            if goal_state is None:
+                                goal_state=ack
+                                on_goal(ack)
+                        else:
+                            turn = response.get("turn") if isinstance(response, dict) else None
+                            if not isinstance(turn, dict) or turn.get("status") not in ("inProgress", "completed", "failed", "interrupted"):
+                                raise NativeTurnError("invalid_turn_start_receipt")
+                            self._set_turn(turn.get("id"))
+                            ack_status = turn["status"]
                         acknowledged = True
-                    if terminal is not None and acknowledged and started:
+                    if goal_mode and acknowledged and goal_state is not None and goal_state["status"]!="active" and not started:
+                        # A goal can become complete while its last tool call is
+                        # still running. Confirm the final native status only
+                        # after a matching terminal Turn has been observed.
+                        if not last_turn:
+                            raise NativeTurnError("goal_stopped_without_terminal_turn")
+                        remaining=deadline-time.monotonic()
+                        if remaining<=0:
+                            raise NativeTurnError("goal_timeout")
+                        current=self._call("thread/goal/get",{"threadId":thread_id},min(remaining,10))
+                        current=checked_goal(current.get("goal") if isinstance(current,dict) else None)
+                        if current["status"]!=goal_state["status"] or current["tokensUsed"]<goal_state["tokensUsed"]:
+                            raise NativeTurnError("goal_terminal_status_changed")
+                        on_goal(current)
+                        thread_read=self._call("thread/read",{"threadId":thread_id,"includeTurns":False},
+                                               min(max(deadline-time.monotonic(),.01),10))
+                        thread=thread_read.get("thread") if isinstance(thread_read,dict) else None
+                        if (not isinstance(thread,dict) or thread.get("id")!=thread_id
+                                or not isinstance(thread.get("status"),dict)
+                                or thread["status"].get("type")!="idle"):
+                            raise NativeTurnError("goal_terminal_thread_not_idle")
+                        if (current["status"]=="complete" and last_status=="completed"
+                                and current["tokensUsed"]<=goal_token_budget):
+                            status="completed"
+                        else:
+                            status="interrupted" if self._goal_stop_requested else "failed"
+                        self._terminal_verified=True
+                        return TurnReceipt(thread_id,last_turn,status,(final_text or fallback_text)[-MAX_RESULT_TEXT:])
+                    if not goal_mode and terminal is not None and acknowledged and started:
                         if ack_status not in ("inProgress", terminal):
                             raise NativeTurnError("terminal_status_mismatch")
                         self._terminal_verified = True
@@ -309,6 +390,23 @@ class NativeSession:
                         continue
                     if method == "error":
                         raise NativeTurnError("native_error")
+                    if method in ("thread/goal/updated","thread/goal/cleared"):
+                        if not isinstance(params,dict):
+                            raise NativeTurnError("invalid_goal_notification")
+                        if params.get("threadId")!=thread_id:
+                            if goal_mode:
+                                raise NativeTurnError("foreign_goal_mutation")
+                            continue
+                        if not goal_mode or method=="thread/goal/cleared":
+                            raise NativeTurnError("unadmitted_goal_mutation")
+                        observed=checked_goal(params.get("goal"))
+                        if (goal_state is not None and (observed["tokensUsed"]<goal_state["tokensUsed"]
+                                or observed["timeUsedSeconds"]<goal_state["timeUsedSeconds"]
+                                or (goal_state["status"]!="active" and observed["status"]=="active"))):
+                            raise NativeTurnError("goal_usage_or_status_reversed")
+                        goal_state=observed
+                        on_goal(observed)
+                        continue
                     if method not in ("turn/started", "turn/completed", "item/completed"):
                         # Other progress notifications are not terminal evidence
                         # and must not be forwarded verbatim (tool logs/secrets).
@@ -328,6 +426,13 @@ class NativeSession:
                         if method == "turn/started":
                             if started or turn.get("status") != "inProgress":
                                 raise NativeTurnError("duplicate_or_invalid_turn_start")
+                            if goal_mode:
+                                candidate=_identifier(turn.get("id"))
+                                if (candidate in seen_turns or len(seen_turns)>=MAX_GOAL_TURNS
+                                        or (goal_state is not None and goal_state["status"]!="active")
+                                        or self._goal_stop_requested):
+                                    raise NativeTurnError("goal_unadmitted_continuation")
+                                seen_turns.add(candidate)
                             self._set_turn(turn.get("id"))
                             started = True
                             if on_started is not None:
@@ -343,8 +448,18 @@ class NativeSession:
                             with self._lock:
                                 if self._request_deadlines:
                                     raise NativeTurnError("terminal_with_unresolved_interactions")
-                                self._finished = True
-                            terminal = status
+                                if not goal_mode:
+                                    self._finished = True
+                            if goal_mode:
+                                with self._lock:
+                                    last_turn,last_status=self._active_turn,status
+                                    self._active_turn=""
+                                on_completed(thread_id,last_turn,status)
+                                started=False
+                                if status!="completed" and not self._goal_stop_requested:
+                                    raise NativeTurnError("goal_turn_failed_or_interrupted")
+                            else:
+                                terminal = status
                     else:
                         if not started or params.get("turnId") != self._active_turn:
                             raise NativeTurnError("item_turn_mismatch")
@@ -362,5 +477,6 @@ class NativeSession:
         finally:
             with self._lock:
                 self._finished = True
+                self._goal_running = False
                 self._requests.clear()
                 self._request_deadlines.clear()
