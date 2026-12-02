@@ -15,6 +15,7 @@ import time
 import uuid
 
 from .models import IntakeRejected
+from .native_session import INTERACTION_TIMEOUT_SEC
 
 QUESTION = "item/tool/requestUserInput"
 COMMAND = "item/commandExecution/requestApproval"
@@ -22,7 +23,7 @@ FILE = "item/fileChange/requestApproval"
 PERMISSIONS = "item/permissions/requestApproval"
 MCP = "mcpServer/elicitation/request"
 ID = re.compile(r"[a-f0-9]{32}\Z")
-TTL = 300
+TTL = INTERACTION_TIMEOUT_SEC
 
 
 def _hash(value):
@@ -102,6 +103,47 @@ def response_for(method, params, action, body=""):
     return {"answers": answers}
 
 
+def ensure_native_schema(db):
+    """One native receipt schema for both local MCP and Feishu ingress."""
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS engineering_native_interactions (
+        interaction_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+        generation TEXT NOT NULL, native_id TEXT NOT NULL, method TEXT NOT NULL,
+        thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, params_sha256 TEXT NOT NULL,
+        expires_at INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN
+            ('pending','submitting','submitted','resolved','invalidated','unknown')),
+        decision_event TEXT UNIQUE, decision_sha256 TEXT,
+        UNIQUE(generation,native_id)
+    );
+    CREATE TABLE IF NOT EXISTS engineering_native_turns (
+        task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+        generation TEXT NOT NULL, thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL DEFAULT '', accounting_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('intent','completed','interrupted','failed','unknown'))
+    );
+            """)
+
+
+def invalidate_native_state(db):
+    """Run only under the sole consumer's startup recovery transaction."""
+    db.execute("UPDATE engineering_native_interactions SET status='invalidated' WHERE status='pending'")
+    db.execute("UPDATE engineering_native_interactions SET status='unknown' WHERE status IN ('submitting','submitted')")
+    db.execute("UPDATE engineering_native_turns SET status='unknown' WHERE status='intent'")
+
+
+def redact_native_text(config, text):
+    """Do not expose configured controller credentials in outward text.
+
+    This is defense in depth, not a complete secret-discovery guarantee.
+    """
+    for name in ("app_secret","agent_openai_api_key","agent_github_read_token","agent_github_write_token"):
+        secret = getattr(config,name,"")
+        if isinstance(secret,str) and secret:
+            text = text.replace(secret,"[redacted]")
+    return re.sub(r"(?i)\b(?:bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})",
+                  "[redacted]",text)
+
+
 class NativeInteractions:
     def __init__(self, config, store, executor, send):
         self.config, self.store, self.executor, self.send = config, store, executor, send
@@ -109,31 +151,6 @@ class NativeInteractions:
         self._live = {}
         self._requests = {}
         self._notify_slots = threading.BoundedSemaphore(2)
-        with store._connect() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS engineering_native_interactions (
-                    interaction_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
-                    generation TEXT NOT NULL, native_id TEXT NOT NULL, method TEXT NOT NULL,
-                    thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, params_sha256 TEXT NOT NULL,
-                    expires_at INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN
-                        ('pending','submitting','submitted','resolved','invalidated','unknown')),
-                    decision_event TEXT UNIQUE, decision_sha256 TEXT,
-                    UNIQUE(generation,native_id)
-                );
-                CREATE TABLE IF NOT EXISTS engineering_native_turns (
-                    task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
-                    generation TEXT NOT NULL, thread_id TEXT NOT NULL,
-                    turn_id TEXT NOT NULL DEFAULT '', accounting_id TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK(status IN ('intent','completed','interrupted','failed','unknown'))
-                );
-            """)
-
-    def recover(self):
-        # Must be called by the sole locked Bot on startup, before workers.
-        with self.store._connect() as db:
-            db.execute("UPDATE engineering_native_interactions SET status='invalidated' WHERE status='pending'")
-            db.execute("UPDATE engineering_native_interactions SET status='unknown' WHERE status IN ('submitting','submitted')")
-            db.execute("UPDATE engineering_native_turns SET status='unknown' WHERE status='intent'")
 
     def _scope(self, task_id, event=None, topic=None, allowed=None):
         binding = self.executor.binding(task_id) if self.executor is not None else None
@@ -162,12 +179,7 @@ class NativeInteractions:
         # Exact configured credentials plus common token forms. Do not send
         # arbitrary command output, environment, proposed patches or URLs.
         value = value if isinstance(value, str) else ""
-        for secret in (self.config.app_secret, self.config.agent_openai_api_key,
-                       self.config.agent_github_read_token, self.config.agent_github_write_token):
-            if secret and secret in value:
-                value = value.replace(secret, "[redacted]")
-        value = re.sub(r"(?i)\b(?:bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})",
-                       "[redacted]", value)
+        value = redact_native_text(self.config,value)
         return "".join(ch if ch.isprintable() else " " for ch in value)[:800]
 
     def _render(self, identity, token, params):
@@ -245,6 +257,39 @@ class NativeInteractions:
                 db.execute("UPDATE engineering_native_interactions SET status='unknown' WHERE task_id=? "
                            "AND status IN ('submitting','submitted')", (task_id,))
 
+    def started(self, task_id, thread_id, turn_id):
+        binding = self._scope(task_id)
+        self._notify(binding, "任务 #" + str(task_id) + " 原生回合已启动；可使用 /pending 或 /steer " + str(task_id) + " <要求>。")
+
+    def sessions(self, event, allowed):
+        """Read-only inventory of the actor's latest per-topic repository tasks."""
+        if not allowed:
+            return "当前没有已授权研发会话。"
+        aliases = sorted(allowed)
+        # Do not return task bodies, filenames, private paths, or other actors' metadata.
+        placeholders = ",".join("?" for _ in aliases)
+        with self.store._connect() as db:
+            rows = db.execute(
+                "SELECT t.id,t.repository,t.mode,t.status,c.topic,n.status AS native_status,"
+                "(SELECT COUNT(*) FROM engineering_native_interactions i WHERE i.task_id=t.id "
+                "AND i.status='pending' AND i.expires_at>?) AS awaiting "
+                "FROM engineering_contexts c JOIN engineering_context_tasks x ON x.context_id=c.context_id "
+                "JOIN tasks t ON t.id=x.task_id LEFT JOIN engineering_native_turns n ON n.task_id=t.id "
+                "WHERE c.tenant=? AND c.chat=? AND c.actor=? AND t.repository IN ("+placeholders+") "
+                "AND t.id=(SELECT MAX(y.task_id) FROM engineering_context_tasks y JOIN tasks q ON q.id=y.task_id "
+                "WHERE y.context_id=c.context_id AND q.repository=t.repository) "
+                "ORDER BY t.id DESC LIMIT 30",
+                (int(time.time()),event.tenant,event.chat,event.actor,*aliases)).fetchall()
+        if not rows:
+            return "当前会话中没有你的已授权研发任务。"
+        lines = ["你的研发会话（最近30个仓库/话题；仅状态，不读取历史正文）"]
+        for row in rows:
+            lines.append("#"+str(row["id"])+" "+row["repository"]+" "+row["mode"]+" "+row["status"]+
+                         (" / native="+row["native_status"] if row["native_status"] else "")+
+                         (" / 待确认="+str(row["awaiting"]) if row["awaiting"] else "")+" / "+row["topic"])
+        lines.append("请回复对应原话题继续、查看 /pending 或发送 /steer <任务ID> <要求>；不会按全局最后会话猜测路由。")
+        return "\n".join(lines)
+
     def pending(self, event, topic, allowed):
         with self._lock:
             snapshot = list(self._requests.items())
@@ -262,7 +307,7 @@ class NativeInteractions:
         return "\n\n".join(messages[:5])[:12000] if messages else "当前授权话题无有效待确认请求。"
 
     def respond(self, event, topic, allowed, identity, action, body):
-        if not ID.fullmatch(identity):
+        if not isinstance(identity,str) or not ID.fullmatch(identity):
             raise IntakeRejected("invalid_interaction_id")
         with self._lock:
             entry = self._requests.get(identity)
@@ -275,6 +320,8 @@ class NativeInteractions:
                 raise IntakeRejected("原生运行实例已离线。")
             if _hash(params) != token.params_sha256:
                 raise IntakeRejected("native_request_payload_changed")
+            if redact_native_text(self.config,body) != body:
+                raise IntakeRejected("禁止通过原生回答传递凭据。")
             response = response_for(token.method, params, action, body)
             # Claim durable intent before writing the original RPC once.
             with self.store._connect() as db:
@@ -320,6 +367,8 @@ class NativeInteractions:
         return "已发送精确原生响应；等待原生请求解除及实际执行结果。"
 
     def steer(self, event, topic, allowed, task_id, text):
+        if redact_native_text(self.config,text) != text:
+            raise IntakeRejected("禁止通过原生干预传递凭据。")
         self._scope(task_id, event, topic, allowed)
         with self._lock:
             session = self._live.get(task_id)
