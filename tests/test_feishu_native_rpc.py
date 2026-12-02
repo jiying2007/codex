@@ -29,6 +29,9 @@ if case == "interleaved":
     emit({"method": "serverRequest/resolved",
           "params": {"threadId": "thread-A", "requestId": call["id"]}})
     emit({"id": call["id"], "result": {"turn": {"id": "turn-A"}}})
+elif case == "pending":
+    emit({"id": 18, "method": "item/commandExecution/requestApproval",
+          "params": {"threadId": "thread-A", "turnId": "turn-A"}})
 elif case == "resolved":
     emit({"id": 8, "method": "item/tool/requestUserInput",
           "params": {"threadId": "thread-A", "turnId": "turn-A"}})
@@ -105,6 +108,16 @@ class NativeRpcTests(unittest.TestCase):
             self.assertEqual(rpc.next_event(timeout=3).frame["method"], "serverRequest/resolved")
             with self.assertRaisesRegex(RpcFault, "stale_server_request"):
                 rpc.respond(token, {"answers": {}}, timeout=1)
+
+    def test_resolved_while_response_waits_for_writer(self):
+        with fixture("pending") as rpc, ThreadPoolExecutor(max_workers=1) as pool:
+            token = rpc.next_event(timeout=3).request
+            with rpc._writer:
+                future = pool.submit(rpc.respond, token, {"decision": "decline"}, timeout=3)
+                rpc._dispatch({"method": "serverRequest/resolved",
+                               "params": {"threadId": "thread-A", "requestId": 18}})
+            with self.assertRaisesRegex(RpcFault, "stale_server_request"):
+                future.result(timeout=3)
 
     def test_concurrent_exact_typed_responses(self):
         with fixture("concurrent") as rpc, ThreadPoolExecutor(max_workers=2) as pool:
