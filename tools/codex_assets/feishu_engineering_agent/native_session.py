@@ -133,7 +133,7 @@ class NativeSession:
     def _set_turn(self, turn_id):
         turn_id = _identifier(turn_id)
         with self._lock:
-            if self._finished or (self._active_turn and self._active_turn != turn_id):
+            if self._active_turn and self._active_turn != turn_id:
                 raise NativeTurnError("turn_identity_mismatch")
             self._active_turn = turn_id
         return turn_id
@@ -195,6 +195,7 @@ class NativeSession:
         deadline = time.monotonic() + timeout
         started = False
         acknowledged = False
+        ack_status = None
         terminal = None
         final_text = ""
         fallback_text = ""
@@ -214,8 +215,11 @@ class NativeSession:
                         if not isinstance(turn, dict) or turn.get("status") not in ("inProgress", "completed", "failed", "interrupted"):
                             raise NativeTurnError("invalid_turn_start_receipt")
                         self._set_turn(turn.get("id"))
+                        ack_status = turn["status"]
                         acknowledged = True
                     if terminal is not None and acknowledged and started:
+                        if ack_status not in ("inProgress", terminal):
+                            raise NativeTurnError("terminal_status_mismatch")
                         return TurnReceipt(thread_id, self._active_turn, terminal,
                                            (final_text or fallback_text)[-MAX_TEXT:])
                     remaining = deadline - time.monotonic()
