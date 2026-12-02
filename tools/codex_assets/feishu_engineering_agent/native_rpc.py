@@ -23,6 +23,20 @@ MAX_EVENTS = 128
 MAX_REQUESTS = 4096
 MAX_PENDING = 32
 
+# The controller consumes final item and turn receipts, not per-token/tool
+# deltas. These known native notifications carry no request/terminal authority.
+# Dropping them before the bounded queue prevents streaming output from
+# crowding out a real approval or terminal event. Unknown methods, requests
+# and all other notifications still go through the strict transport.
+STREAM_DELTAS = frozenset((
+    "item/agentMessage/delta",
+    "item/reasoning/textDelta",
+    "item/reasoning/summaryTextDelta",
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta",
+    "item/plan/delta",
+))
+
 
 class RpcFault(RuntimeError):
     pass
@@ -184,6 +198,10 @@ class NativeRpc:
                                                hashlib.sha256(_encode(params)).hexdigest())
                     self._seen_server.add(key)
                     self._server[key] = token
+                elif method in STREAM_DELTAS:
+                    if not isinstance(params, dict):
+                        raise RpcFault("invalid_stream_notification")
+                    return
                 elif method == "serverRequest/resolved":
                     if not isinstance(params, dict):
                         raise RpcFault("invalid_resolved_event")
