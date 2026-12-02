@@ -75,14 +75,16 @@ def _unique(pairs):
 
 
 def scoped_file_permissions(params,binding,*,host_root=None,protected=()):
-    """Affirm only exact ordinary files already in the effective workspace.
+    """Confirm exact file reads or empty write directories inside the workspace.
 
-    This is not a privilege escalation. Reject network, special/glob paths,
-    directories, unknown environments and session-wide grants. The fixture
+    The qualified native Linux sandbox treats a writable root as a directory;
+    granting a file as a write root can crash it. Never approve such grants.
+    Reject network, special/glob paths, nonempty write directories, unknown
+    environments and session-wide grants. The fixture
     may supply its explicitly mapped host root; production uses native cwd.
     """
     def reject():
-        raise IntakeRejected("该原生请求无法证明仅限既有工作区普通文件；禁止扩大权限。")
+        raise IntakeRejected("该原生请求不属于已允许的普通文件读取或空子目录写入；禁止扩大权限。")
     if (binding is None or binding.mode not in ("read-only","workspace-write")
             or not isinstance(params,dict) or params.get("cwd")!=binding.cwd
             or params.get("threadId")!=binding.thread_id
@@ -139,9 +141,17 @@ def scoped_file_permissions(params,binding,*,host_root=None,protected=()):
                 if actual==blocked or blocked in actual.parents or actual in blocked.parents:
                     reject()
             meta=actual.lstat()
-            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid!=os.getuid()
-                    or meta.st_nlink!=1 or meta.st_mode&0o022):
+            if meta.st_uid!=os.getuid() or meta.st_mode&0o022:
                 reject()
+            if entry["access"]=="read":
+                if not stat.S_ISREG(meta.st_mode) or meta.st_nlink!=1:
+                    reject()
+            else:
+                # Codex expects directory-valued write roots. A pre-existing
+                # empty real subdirectory is the only admissible write grant;
+                # no sibling, parent, .git or arbitrary broad root is added.
+                if not stat.S_ISDIR(meta.st_mode) or any(actual.iterdir()):
+                    reject()
         except (OSError,ValueError,RuntimeError):
             reject()
         key=(entry["access"],str(native))
@@ -318,7 +328,7 @@ class NativeInteractions:
                 root=pathlib.PurePosixPath(session.binding.cwd)
                 paths=[entry["access"]+" "+self._safe(str(pathlib.PurePosixPath(entry["path"]["path"]).relative_to(root)))
                        for entry in response["permissions"]["fileSystem"]["entries"]]
-                return (title+"\n仅确认当前工作区内已允许的精确普通文件（仅本回合；不增加网络或命令权限）：\n"+
+                return (title+"\n仅确认当前工作区已允许的普通文件读取或空子目录写入（仅本回合；不增加网络或命令权限）：\n"+
                         "\n".join(paths)+"\n同话题回复 /approve "+identity+" 或 /deny "+identity)
             except IntakeRejected:
                 pass
