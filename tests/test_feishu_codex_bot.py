@@ -856,6 +856,7 @@ class FeishuCodexBotTest(unittest.TestCase):
         task.header=types.SimpleNamespace(tenant_key="tenant")
         task.event.message.chat_type="p2p"
         bot.on_message(task)
+        bot.refill_pending()
         job=bot.jobs.get_nowait()
         with native_process_fixture(self,answer="r"*1200) as (popen,processes), \
                 mock.patch.object(bot.jobs,"get",side_effect=[job,SystemExit]), \
@@ -909,6 +910,7 @@ class FeishuCodexBotTest(unittest.TestCase):
             task.header=types.SimpleNamespace(tenant_key="tenant")
             task.event.message.chat_type="p2p"
             bot.on_message(task)
+            bot.refill_pending()
             job=bot.jobs.get_nowait()
             self.assertTrue(store.claim_queued(job.task_id))
             with native_process_fixture(self,answer="fixture report"):
