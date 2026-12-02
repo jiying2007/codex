@@ -1,0 +1,51 @@
+name: Native Protocol Qualification
+
+# A real public Codex binary, never a paid turn or live deployment.
+on:
+  pull_request:
+    paths:
+      - scripts/feishu-native-probe.py
+      - tests/test_feishu_native_probe.py
+      - .github/workflows/feishu-native-qualification.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  no-model-native:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Install Bubblewrap on disposable runner
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y bubblewrap
+      - name: Download exact official reference binary and verify digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/feishu-native-reference"
+          mkdir -p "$dir"
+          archive="$dir/codex.tar.gz"
+          # Reference release, NOT a claim about the installed production version.
+          curl --proto '=https' --tlsv1.2 --fail --location --retry 2 \
+            --max-time 180 --output "$archive" \
+            https://github.com/openai/codex/releases/download/rust-v0.169.0/codex-x86_64-unknown-linux-musl.tar.gz
+          printf '%s  %s\n' 9af4d751fce183faedea629437d5252dbf458eeb04130cf4f97be844621ea985 "$archive" | sha256sum -c -
+          tar -xOzf "$archive" codex-x86_64-unknown-linux-musl > "$dir/codex"
+          chmod 0700 "$dir/codex"
+      - name: Observe real native schema and handshake without credentials or network
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "source_checkout=$(git rev-parse HEAD)"
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+            /usr/bin/python3 -B scripts/feishu-native-probe.py \
+            --codex-bin "$RUNNER_TEMP/feishu-native-reference/codex" --timeout 45
+          echo "production_qualified=false; actual_feishu=false; actual_gateway=false"
