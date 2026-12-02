@@ -130,6 +130,18 @@ class NativeSession:
         self.binding = ThreadBinding(thread_id, cwd, model, provider, mode)
         return self.binding
 
+    def release_thread(self, timeout=15):
+        """Release only our idle or terminal native thread; never delete history."""
+        with self._lock:
+            if self.binding is None or (self._used and not self._finished):
+                raise NativeTurnError("thread_release_while_running")
+            thread_id = self.binding.thread_id
+            self._finished = True
+        response = self._call("thread/unsubscribe", {"threadId": thread_id}, timeout)
+        if not isinstance(response, dict) or response.get("status") != "unsubscribed":
+            raise NativeTurnError("thread_release_receipt_invalid")
+        return True
+
     def _set_turn(self, turn_id):
         turn_id = _identifier(turn_id)
         with self._lock:
