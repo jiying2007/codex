@@ -121,6 +121,21 @@ def ensure_native_schema(db):
         turn_id TEXT NOT NULL DEFAULT '', accounting_id TEXT NOT NULL,
         status TEXT NOT NULL CHECK(status IN ('intent','completed','interrupted','failed','unknown'))
     );
+    CREATE TABLE IF NOT EXISTS engineering_native_goals (
+        task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+        token_budget INTEGER NOT NULL,
+        objective_sha256 TEXT NOT NULL DEFAULT '',
+        observed_status TEXT NOT NULL DEFAULT '',
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        seconds_used INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS engineering_native_goal_turns (
+        task_id INTEGER NOT NULL REFERENCES engineering_native_goals(task_id),
+        sequence INTEGER NOT NULL,
+        turn_id TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK(status IN ('intent','completed','interrupted','failed','unknown')),
+        PRIMARY KEY(task_id,sequence)
+    );
             """)
 
 
@@ -129,6 +144,7 @@ def invalidate_native_state(db):
     db.execute("UPDATE engineering_native_interactions SET status='invalidated' WHERE status='pending'")
     db.execute("UPDATE engineering_native_interactions SET status='unknown' WHERE status IN ('submitting','submitted')")
     db.execute("UPDATE engineering_native_turns SET status='unknown' WHERE status='intent'")
+    db.execute("UPDATE engineering_native_goal_turns SET status='unknown' WHERE status='intent'")
 
 
 def redact_native_text(config, text):
