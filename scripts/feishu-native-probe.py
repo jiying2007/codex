@@ -235,7 +235,7 @@ def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False):
             # The actual production argument constructor and custom provider
             # are exercised without a real key or any network access.
             fixture = SimpleNamespace(agent_budget_backend="litellm",
-                agent_billing_source="external_gateway", agent_openai_api_key="fixture-not-a-real-key",
+                agent_billing_source="external_gateway", agent_openai_api_key=str(0),
                 agent_budget_key_alias="fixture", agent_model="gpt-5.4",
                 agent_openai_base_url="http://127.0.0.1:9/v1", agent_budget_max_usd="1")
             args = native_server_args(fixture, "018f0000-0000-4000-8000-000000000019")
