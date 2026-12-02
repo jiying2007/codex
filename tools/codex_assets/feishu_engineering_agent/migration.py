@@ -304,7 +304,7 @@ def _native_entry(path, root, device):
     return info,relative
 
 
-def _native_file_receipt(path, info):
+def _native_file_receipt(path, info, *, destination=None):
     fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
     with os.fdopen(fd,"rb") as stream:
         before=os.fstat(stream.fileno())
@@ -314,16 +314,22 @@ def _native_file_receipt(path, info):
             raise MigrationRejected("native history file identity changed")
         digest=hashlib.sha256()
         total=0
-        while True:
-            block=stream.read(1024*1024)
-            if not block:
-                break
-            total+=len(block)
-            if total>before.st_size:
+        with (destination.open("xb") if destination is not None else contextlib.nullcontext()) as output:
+            while True:
+                block=stream.read(1024*1024)
+                if not block:
+                    break
+                total+=len(block)
+                if total>before.st_size:
+                    raise MigrationRejected("native history changed while reading")
+                digest.update(block)
+                if output is not None:
+                    output.write(block)
+            if total!=before.st_size or identity(os.fstat(stream.fileno()))!=identity(before):
                 raise MigrationRejected("native history changed while reading")
-            digest.update(block)
-        if total!=before.st_size or identity(os.fstat(stream.fileno()))!=identity(before):
-            raise MigrationRejected("native history changed while reading")
+            if output is not None:
+                output.flush()
+                os.fsync(output.fileno())
     return {"size":total,"sha256":digest.hexdigest(),"mode":0o700 if info.st_mode&0o100 else 0o600}
 
 
@@ -343,7 +349,9 @@ def _native_inventory(root,required):
     directories=[]
     seen={}
     total=0
-    for current,dirs,names in os.walk(root,topdown=True,followlinks=False):
+    def walk_failed(error):
+        raise MigrationRejected("native home traversal failed") from error
+    for current,dirs,names in os.walk(root,topdown=True,followlinks=False,onerror=walk_failed):
         parent=pathlib.Path(current)
         for name in sorted(dirs):
             path=parent/name
@@ -351,6 +359,8 @@ def _native_inventory(root,required):
             if not stat.S_ISDIR(info.st_mode):
                 raise MigrationRejected("native directory replaced")
             directories.append(relative)
+            if len(files)+len(directories)>MAX_NATIVE_FILES:
+                raise MigrationRejected("native home exceeds entry bound")
         for name in sorted(names):
             path=parent/name
             info,relative=_native_entry(path,root,device)
@@ -394,6 +404,7 @@ def _native_home_from_policy(policy_path,env_path,homes,protected):
     from ..feishu_codex_bot import FeishuCodexError,load_env_file
     values=[]
     policy={}
+    env={}
     try:
         if policy_path is not None:
             _private_file(policy_path)
@@ -403,7 +414,8 @@ def _native_home_from_policy(policy_path,env_path,homes,protected):
             values.append(policy.get("agent_codex_home",""))
         if env_path is not None:
             _private_file(env_path)
-            values.append(load_env_file(env_path).get("FEISHU_AGENT_CODEX_HOME",""))
+            env=load_env_file(env_path)
+            values.append(env.get("FEISHU_AGENT_CODEX_HOME",""))
         values.append(os.environ.get("FEISHU_AGENT_CODEX_HOME",""))
     except (ValueError,OSError,FeishuCodexError):
         raise MigrationRejected("native home configuration cannot be verified") from None
@@ -412,7 +424,7 @@ def _native_home_from_policy(policy_path,env_path,homes,protected):
         if value:
             if not isinstance(value,str):
                 raise MigrationRejected("native home must be an explicit absolute path")
-            path=pathlib.Path(value)
+            path=pathlib.Path(value.strip()).expanduser()
             if not path.is_absolute() or path.resolve()!=path:
                 raise MigrationRejected("native home must be absolute and nonsymlink")
             paths.add(path)
@@ -421,8 +433,10 @@ def _native_home_from_policy(policy_path,env_path,homes,protected):
     if not paths:
         return None
     root=next(iter(paths))
-    personal=pathlib.Path(os.environ.get("CODEX_HOME",str(pathlib.Path.home()/".codex"))).expanduser().resolve()
-    forbidden=[pathlib.Path.home().resolve(),personal,*protected]
+    personals=[pathlib.Path.home()/".codex"]
+    personals.extend(pathlib.Path(value).expanduser() for value in
+                     (os.environ.get("CODEX_HOME"),env.get("CODEX_HOME")) if value)
+    forbidden=[pathlib.Path.home().resolve(),*(p.resolve() for p in personals),*protected]
     # A dedicated subdirectory under user HOME is fine; the entire HOME is not.
     for candidate in forbidden:
         if candidate==pathlib.Path.home().resolve():
@@ -593,11 +607,8 @@ class MigrationPlan:
                     # Exact identity and before/after inventories are checked
                     # under the operator's external all-writers freeze.
                     info,_=_native_entry(source,native_home,native_home.lstat().st_dev)
-                    if _native_file_receipt(source,info)!=receipt:
-                        raise MigrationRejected("native source changed before copy")
-                    fd=os.open(str(source),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
-                    with os.fdopen(fd,"rb") as src,dest.open("xb") as dst:
-                        shutil.copyfileobj(src,dst,length=65536)
+                    if _native_file_receipt(source,info,destination=dest)!=receipt:
+                        raise MigrationRejected("native source changed during copy")
                     dest.chmod(receipt["mode"])
                     if _native_file_receipt(dest,dest.lstat())!=receipt:
                         raise MigrationRejected("native home copy differs from recorded bytes")
