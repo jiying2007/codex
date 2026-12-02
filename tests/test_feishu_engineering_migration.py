@@ -125,6 +125,129 @@ class MigrationContractTest(unittest.TestCase):
             self.plan.backup(self.root/"unpublished-paired")
         self.assertTrue(pending.exists())
 
+    def _native_fixture(self):
+        home=self.root/"dedicated-codex"
+        home.mkdir(mode=0o700)
+        thread="018f0000-0000-7000-8000-000000000011"
+        cwd="/srv/fixture-worktree"
+        rollout=home/"sessions/2026/12/02"/("rollout-2026-12-02T00-00-00-"+thread+".jsonl")
+        rollout.parent.mkdir(mode=0o700,parents=True)
+        rollout.write_text(json.dumps({"type":"session_meta","payload":{"id":thread,"cwd":cwd}})+"\n"+
+                           json.dumps({"type":"response_item","payload":{"type":"message","role":"assistant",
+                               "content":[{"type":"output_text","text":"private synthetic history"}]}})+"\n",
+                           encoding="utf-8")
+        rollout.chmod(0o600)
+        (home/"empty").mkdir(mode=0o700)
+        (home/"bin").mkdir(mode=0o700)
+        helper=home/"bin"/"fixture"
+        helper.write_bytes(b"synthetic executable bytes")
+        helper.chmod(0o700)
+        state=home/"state_5.sqlite"
+        with sqlite3.connect(str(state)) as db:
+            db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO threads VALUES (?)",(thread,))
+        state.chmod(0o600)
+        with sqlite3.connect(str(self.db)) as db:
+            db.execute("CREATE TABLE engineering_context_tasks(thread_id TEXT,cwd TEXT,codex_home TEXT)")
+            db.execute("INSERT INTO engineering_context_tasks VALUES (?,?,?)",(thread,cwd,str(home)))
+            db.execute("CREATE TABLE engineering_native_turns(thread_id TEXT,status TEXT)")
+            db.execute("INSERT INTO engineering_native_turns VALUES (?,'completed')",(thread,))
+        self.policy.write_text(json.dumps({"agent_codex_home":str(home)}),encoding="utf-8")
+        return home,rollout,thread,cwd
+
+    def test_native_history_is_paired_with_exact_thread_and_sqlite(self):
+        home,rollout,thread,cwd=self._native_fixture()
+        before=rollout.read_bytes()
+        inspected=self.plan.inspect()
+        self.assertTrue(inspected["native_home_present"])
+        self.assertEqual(1,inspected["native_thread_count"])
+        self.assertEqual(3,inspected["native_file_count"])
+        target=self.root/"paired-native"
+        receipt=self.plan.backup(target)
+        self.assertEqual(1,receipt["native_thread_count"])
+        dest=target/"native-codex-home"
+        manifest=json.loads((target/"manifest.json").read_text())
+        self.assertEqual(hashlib.sha256(before).hexdigest(),manifest["files"][
+            "native-codex-home/"+rollout.relative_to(home).as_posix()])
+        self.assertNotIn("private synthetic history",json.dumps(manifest))
+        self.assertTrue((dest/"empty").is_dir())
+        self.assertEqual(0o700,(dest/"bin/fixture").stat().st_mode&0o777)
+        self.assertEqual(0o600,(dest/rollout.relative_to(home)).stat().st_mode&0o777)
+        restored=MigrationPlan.rehearse_restore(target)
+        self.assertTrue(restored["restore_rehearsed"])
+        self.assertEqual(1,restored["native_thread_count"])
+        self.assertFalse(restored["native_resume_exercised"])
+        self.assertEqual(before,rollout.read_bytes())
+        (dest/rollout.relative_to(home)).write_text("changed")
+        with self.assertRaises(MigrationRejected):
+            MigrationPlan.rehearse_restore(target)
+        self.assertEqual(before,rollout.read_bytes())
+
+    def test_recorded_native_history_cannot_be_omitted_or_substituted(self):
+        home,rollout,thread,cwd=self._native_fixture()
+        original=rollout.read_bytes()
+        self.policy.write_text("{}")
+        with self.assertRaisesRegex(MigrationRejected,"configured native home"):
+            self.plan.inspect()
+        other=self.root/"other-native"
+        other.mkdir(mode=0o700)
+        self.policy.write_text(json.dumps({"agent_codex_home":str(other)}))
+        with self.assertRaisesRegex(MigrationRejected,"configured native home"):
+            self.plan.inspect()
+        self.policy.write_text(json.dumps({"agent_codex_home":str(home)}))
+        rollout.unlink()
+        with self.assertRaisesRegex(MigrationRejected,"rollout is missing"):
+            self.plan.backup(self.root/"native-missing")
+        rollout.write_text(json.dumps({"type":"session_meta","payload":{"id":thread,"cwd":"/wrong"}})+"\n")
+        with self.assertRaisesRegex(MigrationRejected,"workspace mismatch"):
+            self.plan.inspect()
+        rollout.write_bytes(original)
+        duplicate=home/"archived_sessions"
+        duplicate.mkdir(mode=0o700)
+        (duplicate/rollout.name).write_bytes(original)
+        with self.assertRaisesRegex(MigrationRejected,"workspace mismatch"):
+            self.plan.inspect()
+
+    def test_native_home_rejects_credentials_links_mount_overlap_and_partial_inventory(self):
+        home,rollout,thread,cwd=self._native_fixture()
+        auth=home/"auth.json"
+        auth.write_text("{}")
+        with self.assertRaisesRegex(MigrationRejected,"personal credential"):
+            self.plan.inspect()
+        auth.unlink()
+        link=home/"linked"
+        link.symlink_to(rollout)
+        with self.assertRaisesRegex(MigrationRejected,"unsafe native home"):
+            self.plan.inspect()
+        link.unlink()
+        os.link(rollout,link)
+        with self.assertRaisesRegex(MigrationRejected,"native home file"):
+            self.plan.inspect()
+        link.unlink()
+        with self.assertRaisesRegex(MigrationRejected,"inside native home"):
+            self.plan.backup(home/"archive")
+        self.policy.write_text(json.dumps({"agent_codex_home":str(self.root)}))
+        with self.assertRaisesRegex(MigrationRejected,"overlaps"):
+            self.plan.inspect()
+
+    def test_native_wal_is_restored_without_opening_live_native_database(self):
+        home,rollout,thread,cwd=self._native_fixture()
+        state=home/"state_5.sqlite"
+        with contextlib.closing(sqlite3.connect(str(state))) as live:
+            live.execute("PRAGMA journal_mode=WAL")
+            live.execute("PRAGMA wal_autocheckpoint=0")
+            live.execute("INSERT INTO threads VALUES ('fixture-wal-row')")
+            live.commit()
+            wal=state.with_name(state.name+"-wal")
+            self.assertTrue(wal.exists())
+            # Controlled fixture: keep a connection open only to preserve the
+            # WAL; no further writes occur during this snapshot.
+            target=self.root/"native-wal-backup"
+            self.plan.backup(target)
+            self.assertTrue((target/"native-codex-home"/wal.name).exists())
+            self.assertTrue(MigrationPlan.rehearse_restore(target)["restore_rehearsed"])
+            self.assertEqual(2,live.execute("SELECT COUNT(*) FROM threads").fetchone()[0])
+
     def test_restore_includes_spool_manifest_and_empty_spool(self):
         nested = self.spool / "manifest.json"
         nested.write_text("fixture-spool-payload", encoding="utf-8")
