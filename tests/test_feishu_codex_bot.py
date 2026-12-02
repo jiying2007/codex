@@ -44,6 +44,58 @@ class FakeProcess:
         return self.returncode
 
 
+NATIVE_FIXTURE = r"""
+import json, sys, time
+answer, expected_mode, expected_cwd, case = sys.argv[1:]
+tid = "018f0000-0000-7000-8000-000000000011"
+turn = "018f0000-0000-7000-8000-000000000012"
+def read():
+    return json.loads(sys.stdin.readline())
+def emit(value):
+    print(json.dumps(value), flush=True)
+def reply(req, result):
+    emit({"id": req["id"], "result": result})
+def event(method, **params):
+    emit({"method": method, "params": params})
+req = read()
+assert req["method"] == "initialize"
+reply(req, {"userAgent": "fixture"})
+assert read()["method"] == "initialized"
+req = read()
+assert req["method"] == "thread/start"
+p = req["params"]
+assert p["cwd"] == expected_cwd and p["sandbox"] == expected_mode
+assert p["modelProvider"] == "feishu_agent_gateway" and p["model"] == "fixture-model"
+assert p["approvalPolicy"] == "on-request" and p["approvalsReviewer"] == "user"
+reply(req, {"thread":{"id":tid,"cwd":expected_cwd,"ephemeral":False,
+                       "modelProvider":"feishu_agent_gateway","status":{"type":"idle"}},
+            "cwd":expected_cwd,"model":"fixture-model","modelProvider":"feishu_agent_gateway",
+            "sandbox":{"type":"readOnly" if expected_mode=="read-only" else "workspaceWrite","networkAccess":False},
+            "approvalPolicy":"on-request","approvalsReviewer":"user"})
+req = read()
+assert req["method"] == "turn/start" and req["params"]["threadId"] == tid
+prompt = req["params"]["input"][0]["text"]
+assert ("当前隔离 worktree" if expected_mode=="workspace-write" else "只读") in prompt
+event("turn/started", threadId=tid, turn={"id":turn,"status":"inProgress","items":[]})
+reply(req, {"turn":{"id":turn,"status":"inProgress"}})
+if case == "timeout":
+    time.sleep(120)
+if case == "question":
+    emit({"id": 17, "method":"item/tool/requestUserInput",
+          "params":{"threadId":tid,"turnId":turn,"questions":[
+              {"id":"route","question":"选择方案","options":[{"label":"A"},{"label":"B"}]}]}})
+    result=read()
+    assert result == {"id":17,"result":{"answers":{"route":{"answers":["A"]}}}}
+    event("serverRequest/resolved",threadId=tid,requestId=17)
+event("item/completed",threadId=tid,turnId=turn,item={"type":"agentMessage","text":answer,"phase":"final_answer"})
+event("turn/completed",threadId=tid,turn={"id":turn,"status":"completed","items":[],"error":None})
+req=read()
+assert req["method"]=="thread/unsubscribe" and req["params"]=={"threadId":tid}
+reply(req,{"status":"unsubscribed"})
+assert not sys.stdin.readline()
+"""
+
+
 class FeishuCodexBotTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="feishu-codex-test-"))
@@ -617,6 +669,25 @@ class FeishuCodexBotTest(unittest.TestCase):
                 self.assertEqual(config.isolation_bin, run.call_args.args[0][0])
                 git.assert_not_called()
 
+    @contextlib.contextmanager
+    def native_process_fixture(self, mode="read-only", answer="完成", case="normal"):
+        real_popen = subprocess.Popen
+        processes = []
+        def launch(command, **kwargs):
+            self.assertIn("app-server", command)
+            self.assertNotIn("exec", command)
+            self.assertEqual(["--listen","stdio://"],command[-2:])
+            self.assertEqual(subprocess.PIPE,kwargs["stdin"])
+            proc = real_popen([sys.executable,"-u","-c",NATIVE_FIXTURE,
+                               answer,mode,kwargs["cwd"],case],
+                              cwd=str(self.tmp),env={"PATH":os.defpath},
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                              bufsize=0,start_new_session=True)
+            processes.append(proc)
+            return proc
+        with mock.patch.object(feishu_codex_bot.subprocess,"Popen",side_effect=launch) as popen:
+            yield popen, processes
+
     def test_codex_runner_is_read_only_fixed_to_alias_and_strips_secrets(self) -> None:
         runner = feishu_codex_bot.CodexRunner(self.agent_config())
         job = feishu_codex_bot.BotJob(
@@ -629,21 +700,21 @@ class FeishuCodexBotTest(unittest.TestCase):
             "review",
             "检查仓库",
         )
-        process = FakeProcess()
         with mock.patch.dict(
             feishu_codex_bot.os.environ,
             {"FEISHU_APP_SECRET": "must-not-leak", "CODEX_API_KEY": "personal-must-not-leak",
              "OPENAI_API_KEY": "personal-api-must-not-leak"},
             clear=True,
-        ), mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process) as popen:
+        ), self.native_process_fixture() as (popen, processes):
             self.assertEqual("完成", runner.run(job).text)
+        self.assertEqual(0, processes[0].returncode)
         command = popen.call_args.args[0]
         child_env = popen.call_args.kwargs["env"]
-        self.assertIn("--sandbox", command)
-        self.assertIn("read-only", command)
+        self.assertIn("app-server", command)
+        self.assertIn('approval_policy="on-request"', command)
         self.assertIn("--tmpfs", command)
         self.assertIn(str(self.tmp / "mcp/secrets"), command)
-        self.assertIn("-C", command)
+        self.assertIn("--chdir", command)
         self.assertIn(str(self.tmp), command)
         self.assertNotIn("FEISHU_APP_SECRET", child_env)
         self.assertNotIn("CODEX_API_KEY", child_env)
@@ -706,18 +777,16 @@ class FeishuCodexBotTest(unittest.TestCase):
         job = feishu_codex_bot.BotJob(
             9, "om_9", "oc_target", f"agent:{os.getuid()}", "task", "codex", "edit", "修复问题"
         )
-        process = FakeProcess("已修改\n")
-        with mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process) as popen:
+        with self.native_process_fixture(mode="workspace-write", answer="已修改") as (popen, processes):
             result = runner.run(job)
+        self.assertEqual(0, processes[0].returncode)
         self.assertEqual("codex/feishu-9", result.branch_name)
         self.assertEqual("a" * 40, result.commit_hash)
         self.assertTrue(result.text.startswith("本地交付：branch=codex/feishu-9, commit=" + "a" * 40 + "\n"))
         self.assertIn("未执行 push", result.text)
-        self.assertIn("workspace-write", popen.call_args.args[0])
+        self.assertIn("app-server", popen.call_args.args[0])
         self.assertEqual(str(worktree), popen.call_args.kwargs["cwd"])
-        self.assertTrue(
-            any("当前隔离 worktree" in str(argument) for argument in popen.call_args.args[0])
-        )
+        self.assertFalse(any("当前隔离 worktree" in str(argument) for argument in popen.call_args.args[0]))
 
     def test_worktree_manager_creates_branch_and_local_commit(self) -> None:
         repository = self.tmp / "real-repo"
@@ -1066,22 +1135,15 @@ class FeishuCodexBotTest(unittest.TestCase):
         job = feishu_codex_bot.BotJob(
             41, "om_timeout", "oc_target", f"agent:{os.getuid()}", "task", "codex", "review", "检查问题"
         )
-        process = FakeProcess()
-        process.communicate = mock.Mock(
-            side_effect=subprocess.TimeoutExpired(cmd=["codex"], timeout=0.5)
-        )
-        clock = [0]
-        def advanced_clock() -> float:
-            # Other Python internals can call the mocked clock too; a growing
-            # value avoids StopIteration and still makes the timeout deterministic.
-            clock[0] += 10000
-            return float(clock[0])
-        with mock.patch.object(
-            feishu_codex_bot.subprocess, "Popen", return_value=process,
-        ), mock.patch.object(feishu_codex_bot.time, "monotonic", side_effect=advanced_clock):
+        # A real subprocess receives turn/start and then stops responding.
+        runner.config = dataclasses.replace(cfg,codex_timeout_sec=1)
+        with self.native_process_fixture(case="timeout") as (popen, processes):
             with self.assertRaises(feishu_codex_bot.CodexOutcomeUnknown):
                 runner.run(job)
-        self.assertTrue(process.terminated)
+        self.assertIsNotNone(processes[0].poll())
+        with feishu_codex_bot.StateStore(cfg.state_db)._connect() as db:
+            self.assertEqual("unknown",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=41").fetchone()[0])
+            self.assertIsNotNone(db.execute("SELECT 1 FROM engineering_budget_receipts WHERE task_id=41 AND phase='after'").fetchone())
 
     def test_worker_records_unknown_and_does_not_retry_timeout(self) -> None:
         cfg, store, _queued_bot, job = self.queued_agent("unknown-timeout-1", "只读检查")
