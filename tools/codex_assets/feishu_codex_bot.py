@@ -1302,7 +1302,12 @@ def sandbox_command(
     # Toolchain mounts are trusted, explicit inputs. They must not encompass
     # the user's home, repositories, worktrees or private state.
     home = pathlib.Path.home().resolve()
-    protected = list(config.deny_read_paths)
+    attachment_root = config.state_db.parent / "feishu-attachments"
+    if (config.agent_codex_home is not None and _overlaps(attachment_root, config.agent_codex_home)
+            or any(repo.worktree_root is not None and _overlaps(attachment_root, repo.worktree_root)
+                   for repo in config.repositories.values())):
+        raise FeishuCodexError("私有附件目录不能与可写工作区或原生运行目录重叠")
+    protected = list(config.deny_read_paths) + [attachment_root]
     if config.agent_codex_home is not None:
         protected.append(config.agent_codex_home)
     for repo in config.repositories.values():
@@ -1336,6 +1341,10 @@ def sandbox_command(
         if metadata != working_directory / ".git":
             command.extend(["--ro-bind",str(metadata),str(metadata)])
     deny_paths = list(config.deny_read_paths)
+    # Even if the administrator placed the DB below a read-only repository,
+    # hide the entire attachment store; only exact per-task files are bound.
+    if attachment_root.exists() and attachment_root not in deny_paths:
+        deny_paths.append(attachment_root)
     deny_files = []
     if dedicated or verification:
         if dedicated and config.agent_codex_home is None:
