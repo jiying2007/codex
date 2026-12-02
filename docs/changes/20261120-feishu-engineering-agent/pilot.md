@@ -52,7 +52,7 @@ rtk python3 -B ~/codex/scripts/feishu-cutover-preflight.py \
   --root ~/codex --expected-sha <GitHub-main-40位SHA> --exercise-native
 ~~~
 
-该选项从观察到的服务 PATH（无法确认时明确标记为操作者 PATH）及当前私有配置解析 `FEISHU_CODEX_BIN`、`isolation_bin`，核验可信原生 ELF 身份与 SHA256，在临时 HOME、独立网络命名空间运行完整原生握手、读写沙箱、合成 Turn/恢复/问答/拒绝。若配置的 codex 是 npm/Node 包装器，应由操作者核对实际安装包中的原生 ELF 位置，并在冻结配置变更时显式设置；预检不猜测路径、不修改安装。结果只输出证据摘要，绝不把真实私有 env 传给子进程，不读取业务 DB、不触发真实模型。目标主机 `native_reference.status=PASS` 也不是生产资格、真实网关或服务内实际权限证明；`--exercise-native` 失败返回 3，成功返回 0，仍必须检查其他 `blockers_observed`。保留真实主机回执用于后续冻结和验收。
+该选项从观察到的服务 PATH（无法确认时明确标记为操作者 PATH）及当前私有配置解析 `FEISHU_CODEX_BIN`、`isolation_bin`，核验可信原生 ELF 身份与 SHA256，在临时 HOME、独立网络命名空间运行完整原生握手、读写沙箱、合成 Turn/配对备份后实际续接/问答/拒绝/Goal。若配置的 codex 是 npm/Node 包装器，应由操作者核对实际安装包中的原生 ELF 位置，并在冻结配置变更时显式设置；预检不猜测路径、不修改安装。结果只输出证据摘要，绝不把真实私有 env 传给子进程，不读取业务 DB、不触发真实模型。目标主机 `native_reference.status=PASS` 也不是生产资格、真实网关或服务内实际权限证明；`--exercise-native` 失败返回 3，成功返回 0，仍必须检查其他 `blockers_observed`。保留真实主机回执用于后续冻结和验收。
 
 `check-budget` 在 #91 合并后可在保持 `agent_intake_enabled=false` 时单独验证专用网关元数据和空 session 日志读取；它不证明请求级硬预算或最终结算。两个预检均成功也不替代后续冻结、备份、恢复演练与现场验收。
 
@@ -77,7 +77,7 @@ rtk systemctl --user status feishu-codex-bot.service
 
 在备份前确认原私有策略显式记录实际绝对路径 `state_db` 与 `lock_file`。原环境文件和当前命令环境中的 `FEISHU_STATE_DB`、`FEISHU_LOCK_FILE` 若存在，必须与这两个路径一致。不得用新建的无关锁文件冒充真实服务锁。若原配置依赖隐含默认值，须先在服务冻结状态下核实、固定这些有效路径，再备份。
 
-原 DB、WAL/SHM、spool 和配置必须属于服务账号；私有文件 0600、目录 0700。先在冻结状态核对权限，不对运行中的数据库自动改权限。备份包含 SQLite 一致快照、对应旧 ledger、spool 及所提供的私有 policy/env；SQLite backup API 将已提交的 WAL 数据纳入快照，不靠只复制主 DB 文件。备份同时核对同级 `feishu-attachments/` 内所有已登记 ready 附件与研发产物的 ID、大小、SHA256，逐文件纳入同一清单。恢复演练重新核对数据库与字节；缺失、损坏、孤立文件、未完成接收或非空 `feishu-output-staging/` 会阻止备份。先保留未决暂存产物并由操作者核对、单独安全归档，不允许为了通过门禁删除未知效果。该备份不宣称包含外部仓库、worktree、专用 CODEX_HOME 或网关最终账单。
+原 DB、WAL/SHM、spool 和配置必须属于服务账号；私有文件 0600、目录 0700。先在冻结状态核对权限，不对运行中的数据库自动改权限。备份包含 SQLite 一致快照、对应旧 ledger、spool 及所提供的私有 policy/env；SQLite backup API 将已提交的 WAL 数据纳入快照，不靠只复制主 DB 文件。备份同时核对同级 `feishu-attachments/` 内所有已登记 ready 附件与研发产物的 ID、大小、SHA256，逐文件纳入同一清单。恢复演练重新核对数据库与字节；缺失、损坏、孤立文件、未完成接收或非空 `feishu-output-staging/` 会阻止备份。先保留未决暂存产物并由操作者核对、单独安全归档，不允许为了通过门禁删除未知效果。新版备份将明确配置的专用 CODEX_HOME 纳入同一私有 manifest，完整复制常规文件、空目录及原生 SQLite/WAL/SHM 字节；逐文件核验 SHA256、大小和规范化 owner-only 权限。已登记的原生 Thread 必须找到唯一 rollout JSONL，且首条 session_meta 的 ID 和已登记工作目录一致。需要在冻结所有 Bot/MCP/原生进程及其他写入者后执行；配置中的 agent_codex_home / FEISHU_AGENT_CODEX_HOME 与已登记路径必须一致。禁止将个人 HOME、个人 CODEX_HOME、凭据文件、符号/硬链接、跨挂载或仓库目录纳入备份；遇到异常保留原始状态，失败关闭。恢复演练只写临时目录，验证原生 SQLite 和配对历史，不替换真实运行目录；返回 native_resume_exercised=false（生产历史没有在演练中调用模型）。官方参考 CI 使用独立合成会话，将第一次 Turn 的专用目录按同一备份实现恢复后，真实 Codex 续接第二次 Turn，不能替代生产会话恢复。外部仓库、worktree、实际主机路径及网关最终账单仍需要分别核对。
 迁移工具还会检查完整父目录链：父路径必须真实存在、为目录、无符号链接，且不得 group/world writable（sticky 目录如 /tmp 例外）。若仓库路径祖先可被组写入，应将私有状态与备份移到真正私有的目录，不要放宽门禁。
 
 以下命令从任意工作目录运行，使用同一源码与实际 Python 环境。备份父目录须已存在并为 0700；本次目标目录须尚不存在且不在 spool 内，由 backup 创建：

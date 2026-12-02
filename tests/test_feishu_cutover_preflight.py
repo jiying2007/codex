@@ -156,7 +156,7 @@ class CutoverPreflightTests(unittest.TestCase):
              "thread_released","effective_policy_verified","native_attachment_read_only_verified",
              "native_artifact_stage_write_verified","native_command_host_bytes_verified",
              "production_args_workspace_thread")}
-        rpc["synthetic_turns"]={name:True for name in ("native_turn_completed","native_thread_resumed",
+        rpc["synthetic_turns"]={name:True for name in ("native_turn_completed","native_thread_resumed","native_paired_restore_resumed",
              "native_history_observed","accounting_header_verified","native_question_answered",
              "native_command_declined","native_declined_command_not_executed","native_goal_completed")}
         rpc["synthetic_turns"].update(real_model_calls=0,synthetic_responses=8,native_goal_turn_count=2)
