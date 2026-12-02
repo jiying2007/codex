@@ -109,6 +109,8 @@ def publish_artifacts(config, store, task_id, binding, report):
     stage = root / ("task-" + str(task_id))
     sources = []
     if stage.exists() or stage.is_symlink():
+        if binding["mode"] != "edit":
+            raise AttachmentError("artifact_stage_requires_edit_task")
         validate_stage(config,stage)
         with os.scandir(stage) as items:
             for item in items:
@@ -177,7 +179,7 @@ def publish_artifacts(config, store, task_id, binding, report):
         if sources or stage.is_dir():
             try:
                 shutil.rmtree(validate_stage(config,stage))
-            except OSError:
+            except (OSError,AttachmentError):
                 pass
         return [{"id":x[0],"name":x[1],"size":x[2],"sha256":x[3]} for x in records]
     finally:
