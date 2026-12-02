@@ -149,7 +149,11 @@ class NativeProbeTests(unittest.TestCase):
             root=Path(root)
             calls=[]
             def observe(argv,timeout,env,diagnostic,**kwargs):
-                stage=argv[argv.index("/probe/model-fixture.py")+1]
+                # The mount destination and the launched script both use this
+                # path. Only the occurrence after the sandbox separator is argv.
+                child=argv[argv.index("--")+1:]
+                stage=child[child.index("/probe/model-fixture.py")+1]
+                self.assertIn(stage,("first","second"))
                 calls.append((stage,kwargs["fixture_turn"],argv))
                 (root/"fixture-work"/("turn-fixture-"+stage+".json")).write_text(json.dumps(
                     {"requests":1,"header_verified":True,"history_verified":True}),encoding="utf-8")
