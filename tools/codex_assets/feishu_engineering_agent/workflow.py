@@ -27,6 +27,7 @@ def local_agent_policy_digest(
 ) -> str:
     """Canonical digest of the operator-controlled execution policy."""
     payload = {
+        "execution_transport": "app-server",
         "unix_uid": int(unix_uid),
         "repo": check_repo_alias(repo),
         "mode": mode,

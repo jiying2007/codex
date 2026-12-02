@@ -19,6 +19,7 @@ from unittest import mock
 from tools.codex_assets import feishu_codex_bot
 from tools.codex_assets.feishu_agent_mcp import AgentTaskIntake
 from tests.feishu_legacy_fixture import insert_legacy_task
+from tests.feishu_native_fixture import native_process_fixture
 
 
 class FakeProcess:
@@ -629,21 +630,21 @@ class FeishuCodexBotTest(unittest.TestCase):
             "review",
             "检查仓库",
         )
-        process = FakeProcess()
         with mock.patch.dict(
             feishu_codex_bot.os.environ,
             {"FEISHU_APP_SECRET": "must-not-leak", "CODEX_API_KEY": "personal-must-not-leak",
              "OPENAI_API_KEY": "personal-api-must-not-leak"},
             clear=True,
-        ), mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process) as popen:
+        ), native_process_fixture(self) as (popen, processes):
             self.assertEqual("完成", runner.run(job).text)
+        self.assertEqual(0, processes[0].returncode)
         command = popen.call_args.args[0]
         child_env = popen.call_args.kwargs["env"]
-        self.assertIn("--sandbox", command)
-        self.assertIn("read-only", command)
+        self.assertIn("app-server", command)
+        self.assertIn('approval_policy="on-request"', command)
         self.assertIn("--tmpfs", command)
         self.assertIn(str(self.tmp / "mcp/secrets"), command)
-        self.assertIn("-C", command)
+        self.assertIn("--chdir", command)
         self.assertIn(str(self.tmp), command)
         self.assertNotIn("FEISHU_APP_SECRET", child_env)
         self.assertNotIn("CODEX_API_KEY", child_env)
@@ -652,6 +653,60 @@ class FeishuCodexBotTest(unittest.TestCase):
         self.assertEqual(str(self.agent_home), child_env["CODEX_HOME"])
         self.assertEqual("core.hooksPath", child_env["GIT_CONFIG_KEY_0"])
         self.assertEqual("never", child_env["GIT_CONFIG_VALUE_1"])
+
+    def test_remote_native_question_through_authenticated_feishu_ingress(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tools.codex_assets.feishu_engineering_agent.models import InboundEvent, IntakeRejected
+        self.policy.update(engineering_enabled=True, rate_limit_count=10)
+        cfg = self.agent_config()
+        store = feishu_codex_bot.StateStore(cfg.state_db)
+        transport = mock.Mock()
+        runner = feishu_codex_bot.CodexRunner(cfg)
+        bot = feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        task = self.event(message_id="om_native_task",text="分析日志异常")
+        task.header = types.SimpleNamespace(tenant_key="tenant")
+        task.event.message.chat_type = "p2p"
+        bot.on_message(task)
+        task_id = store.pending()[0]["id"]
+        job = bot._decode_job(bot.spool.get(task_id),store.queued_task(task_id))
+        self.assertTrue(store.claim_queued(task_id))
+        with native_process_fixture(self, case="question") as (_, processes):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(runner.run,job,"",persistent_session=True)
+                deadline = time.monotonic() + 8
+                identity = ""
+                while time.monotonic() < deadline:
+                    with store._connect() as db:
+                        row = db.execute("SELECT interaction_id,status FROM engineering_native_interactions WHERE task_id=?",
+                                         (task_id,)).fetchone()
+                    if row is not None and row["status"] == "pending":
+                        identity = row["interaction_id"]
+                        break
+                    if future.done():
+                        future.result()
+                    time.sleep(.02)
+                self.assertTrue(identity)
+                wrong = InboundEvent("feishu_message","tenant",cfg.target_chat_id,
+                                     "ou_other","om_wrong",'/answer '+identity+' {"route":"A"}')
+                with self.assertRaises(IntakeRejected):
+                    bot._native_interactions.respond(wrong,"root:om_native_task",frozenset({"codex"}),
+                                                     identity,"answer",'{"route":"A"}')
+                answer = self.event(message_id="om_native_answer",text='/answer '+identity+' {"route":"A"}')
+                answer.header = task.header
+                answer.event.message.chat_type = "p2p"
+                answer.event.message.root_id = "om_native_task"
+                bot.on_message(answer)
+                result = future.result(timeout=15)
+                self.assertEqual("完成",result.text)
+                self.assertEqual("018f0000-0000-7000-8000-000000000011",result.thread_id)
+        self.assertEqual(0,processes[0].returncode)
+        with store._connect() as db:
+            row = db.execute("SELECT status,decision_sha256 FROM engineering_native_interactions WHERE interaction_id=?",
+                             (identity,)).fetchone()
+            self.assertEqual("resolved",row["status"])
+            self.assertEqual(64,len(row["decision_sha256"]))
+            self.assertEqual("completed",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=?",
+                                                    (task_id,)).fetchone()[0])
 
     def test_agent_intake_rejects_in_place_edit_before_execution(self) -> None:
         self.policy["repositories"]["codex"].update(
@@ -706,18 +761,16 @@ class FeishuCodexBotTest(unittest.TestCase):
         job = feishu_codex_bot.BotJob(
             9, "om_9", "oc_target", f"agent:{os.getuid()}", "task", "codex", "edit", "修复问题"
         )
-        process = FakeProcess("已修改\n")
-        with mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process) as popen:
+        with native_process_fixture(self, mode="workspace-write", answer="已修改") as (popen, processes):
             result = runner.run(job)
+        self.assertEqual(0, processes[0].returncode)
         self.assertEqual("codex/feishu-9", result.branch_name)
         self.assertEqual("a" * 40, result.commit_hash)
         self.assertTrue(result.text.startswith("本地交付：branch=codex/feishu-9, commit=" + "a" * 40 + "\n"))
         self.assertIn("未执行 push", result.text)
-        self.assertIn("workspace-write", popen.call_args.args[0])
+        self.assertIn("app-server", popen.call_args.args[0])
         self.assertEqual(str(worktree), popen.call_args.kwargs["cwd"])
-        self.assertTrue(
-            any("当前隔离 worktree" in str(argument) for argument in popen.call_args.args[0])
-        )
+        self.assertFalse(any("当前隔离 worktree" in str(argument) for argument in popen.call_args.args[0]))
 
     def test_worktree_manager_creates_branch_and_local_commit(self) -> None:
         repository = self.tmp / "real-repo"
@@ -1066,22 +1119,15 @@ class FeishuCodexBotTest(unittest.TestCase):
         job = feishu_codex_bot.BotJob(
             41, "om_timeout", "oc_target", f"agent:{os.getuid()}", "task", "codex", "review", "检查问题"
         )
-        process = FakeProcess()
-        process.communicate = mock.Mock(
-            side_effect=subprocess.TimeoutExpired(cmd=["codex"], timeout=0.5)
-        )
-        clock = [0]
-        def advanced_clock() -> float:
-            # Other Python internals can call the mocked clock too; a growing
-            # value avoids StopIteration and still makes the timeout deterministic.
-            clock[0] += 10000
-            return float(clock[0])
-        with mock.patch.object(
-            feishu_codex_bot.subprocess, "Popen", return_value=process,
-        ), mock.patch.object(feishu_codex_bot.time, "monotonic", side_effect=advanced_clock):
+        # A real subprocess receives turn/start and then stops responding.
+        runner.config = dataclasses.replace(cfg,codex_timeout_sec=1)
+        with native_process_fixture(self, case="timeout") as (popen, processes):
             with self.assertRaises(feishu_codex_bot.CodexOutcomeUnknown):
                 runner.run(job)
-        self.assertTrue(process.terminated)
+        self.assertIsNotNone(processes[0].poll())
+        with feishu_codex_bot.StateStore(cfg.state_db)._connect() as db:
+            self.assertEqual("unknown",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=41").fetchone()[0])
+            self.assertIsNotNone(db.execute("SELECT 1 FROM engineering_budget_receipts WHERE task_id=41 AND phase='after'").fetchone())
 
     def test_worker_records_unknown_and_does_not_retry_timeout(self) -> None:
         cfg, store, _queued_bot, job = self.queued_agent("unknown-timeout-1", "只读检查")
