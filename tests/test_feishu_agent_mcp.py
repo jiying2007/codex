@@ -15,9 +15,7 @@ from unittest import mock
 
 from tools.codex_assets import feishu_agent_mcp, feishu_codex_bot
 from tools.codex_assets.feishu_engineering_agent.models import InboundEvent, IntakeRejected
-from tools.codex_assets.feishu_engineering_agent.sessions import parse_exec_turn
-
-THREAD_ID = "01979c6c-0354-7000-8000-000000000001"
+from tests.feishu_native_fixture import native_process_fixture, NATIVE_THREAD
 
 
 class FeishuAgentMCPTests(unittest.TestCase):
@@ -155,31 +153,18 @@ class FeishuAgentMCPTests(unittest.TestCase):
                 intake.submit_task("codex", "review", "第二次", "case-000007")
             popen.assert_not_called()
 
-    def test_native_exec_receipt_requires_exact_thread_and_terminal_turn(self) -> None:
-        frames = [
-            {"type": "thread.started", "thread_id": THREAD_ID},
-            {"type": "turn.started"},
-            {"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": "private log"}},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "分析完成"}},
-            {"type": "turn.completed", "usage": {}},
-        ]
-        def jsonl(events):
-            return "\n".join(json.dumps(event) for event in events)
-        self.assertEqual((THREAD_ID, "分析完成"), parse_exec_turn(jsonl(frames)))
-        for invalid in (
-            frames[:-1],
-            frames[1:],
-            frames[:2] + [{"type": "turn.failed"}],
-            frames[:1] + frames,
-            frames + [{"type": "error"}],
-            [{"type": "thread.started", "thread_id": "not-a-uuid"}] + frames[1:],
-        ):
-            with self.assertRaises(IntakeRejected):
-                parse_exec_turn(jsonl(invalid))
-        with self.assertRaises(IntakeRejected):
-            parse_exec_turn("not JSONL")
+    def test_native_runner_rejects_wrong_terminal_identity_and_disconnect(self):
+        intake, job = self.queued_job()
+        for offset, case in enumerate(("wrong_turn","disconnect"),100):
+            candidate = dataclasses.replace(job,task_id=job.task_id+offset)
+            with native_process_fixture(self,case=case):
+                with self.assertRaises(feishu_codex_bot.CodexOutcomeUnknown):
+                    feishu_codex_bot.CodexRunner(intake.config).run(candidate)
+            with intake.store._connect() as db:
+                self.assertEqual("unknown",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=?",
+                                                      (candidate.task_id,)).fetchone()[0])
 
-    def test_native_exec_uses_persistent_jsonl_without_model(self) -> None:
+    def test_native_app_server_uses_exact_accounting_and_terminal_receipts(self) -> None:
         intake = self.intake()
         intake.submit_task("codex", "explain", "只读分析", "native-fixture-001")
         bot = feishu_codex_bot.FeishuCodexBot(
@@ -188,23 +173,18 @@ class FeishuAgentMCPTests(unittest.TestCase):
         bot.recover_pending()
         job = bot.jobs.get_nowait()
         runner = feishu_codex_bot.CodexRunner(intake.config)
-        frames = [
-            {"type": "thread.started", "thread_id": THREAD_ID},
-            {"type": "turn.started"},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "完成"}},
-            {"type": "turn.completed", "usage": {}},
-        ]
-        process = mock.Mock()
-        process.returncode = 0
-        process.communicate.return_value = ("\n".join(json.dumps(f) for f in frames), "")
-        with mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process) as popen:
-            result = runner.run(job, "", persistent_session=True)
+        with native_process_fixture(self) as (popen, processes):
+            result = runner.run(job)
         arguments = popen.call_args.args[0]
-        self.assertIn("--json", arguments)
-        self.assertNotIn("--ephemeral", arguments)
-        self.assertIn("read-only", arguments)
-        self.assertEqual(THREAD_ID, result.thread_id)
-        self.assertEqual(self.tmp, result.thread_cwd)
+        self.assertIn("app-server", arguments)
+        self.assertNotIn("exec", arguments)
+        self.assertEqual("",result.thread_id)
+        self.assertIsNone(result.thread_cwd)
+        with intake.store._connect() as db:
+            native = db.execute("SELECT thread_id,turn_id,status FROM engineering_native_turns WHERE task_id=?",(job.task_id,)).fetchone()
+        self.assertEqual(NATIVE_THREAD,native["thread_id"])
+        self.assertEqual("completed",native["status"])
+        self.assertTrue(native["turn_id"])
         self.assertEqual("完成", result.text)
         self.assertIsNone(result.worktree_path)
         self.assertIn('model_provider="feishu_agent_gateway"', arguments)
@@ -225,14 +205,6 @@ class FeishuAgentMCPTests(unittest.TestCase):
         self.assertEqual("pending", by_phase["after"]["settlement"])
         self.assertEqual("0.01", by_phase["after"]["observed_request_cost_usd"])
         self.assertEqual("fixture-upstream-model", by_phase["after"]["requests"][0]["model"])
-        # Use a distinct synthetic task ID: each paid launch is effect-once.
-        import dataclasses
-        job = dataclasses.replace(job, task_id=job.task_id + 1000)
-        process.communicate.return_value = ('{"type":"thread.started"}', "")
-        with mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process):
-            with self.assertRaises(feishu_codex_bot.CodexOutcomeUnknown):
-                runner.run(job, "", persistent_session=True)
-
     def test_agent_codex_identity_isolated_from_personal_home_and_auth(self) -> None:
         config = self.intake().config
         runner = feishu_codex_bot.CodexRunner(config)
@@ -440,9 +412,7 @@ class FeishuAgentMCPTests(unittest.TestCase):
             with self.assertRaises(feishu_codex_bot.FeishuCodexError):
                 runner.run(job)
             popen.assert_not_called()
-        process = mock.Mock(returncode=0)
-        process.communicate.return_value = ("done", "")
-        with mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process) as popen:
+        with native_process_fixture(self,answer="done") as (popen,_):
             runner.run(job)
             self.assertEqual(1, popen.call_count)
             with intake.store._connect() as db:
@@ -460,8 +430,6 @@ class FeishuAgentMCPTests(unittest.TestCase):
     def test_accounting_identity_is_durable_before_process_and_insert_failure_blocks_launch(self):
         intake, job = self.queued_job()
         runner = feishu_codex_bot.CodexRunner(intake.config)
-        process = mock.Mock(returncode=0)
-        process.communicate.return_value = ("done", "")
 
         def launch(command, **_kwargs):
             with intake.store._connect() as db:
@@ -470,9 +438,8 @@ class FeishuAgentMCPTests(unittest.TestCase):
             self.assertIsNotNone(saved)
             identity = json.loads(saved[0])["session_id"]
             self.assertTrue(any(identity in argument and "http_headers=" in argument for argument in command))
-            return process
 
-        with mock.patch.object(feishu_codex_bot.subprocess, "Popen", side_effect=launch):
+        with native_process_fixture(self,answer="done",before_launch=launch):
             runner.run(job)
         second = dataclasses.replace(job, task_id=job.task_id + 1000)
         with intake.store._connect() as db:
@@ -488,12 +455,10 @@ class FeishuAgentMCPTests(unittest.TestCase):
 
     def test_delayed_request_logs_remain_pending_without_invented_zero_cost(self):
         intake, job = self.queued_job()
-        process = mock.Mock(returncode=0)
-        process.communicate.return_value = ("done", "")
         with mock.patch("tools.codex_assets.feishu_engineering_agent.budget.read_spend_page",
                         return_value={"data": [], "page": 1, "page_size": 100, "total": 0,
                                       "total_pages": 0, "total_is_capped": False}), \
-                mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process):
+                native_process_fixture(self,answer="done"):
             self.assertEqual("done", feishu_codex_bot.CodexRunner(intake.config).run(job).text)
         with intake.store._connect() as db:
             after = json.loads(db.execute("SELECT receipt_json FROM engineering_budget_receipts "
@@ -507,11 +472,9 @@ class FeishuAgentMCPTests(unittest.TestCase):
         from tools.codex_assets.feishu_engineering_agent.budget import BudgetError
         intake, job = self.queued_job()
         runner = feishu_codex_bot.CodexRunner(intake.config)
-        process = mock.Mock(returncode=0)
-        process.communicate.return_value = ("done", "")
         with mock.patch("tools.codex_assets.feishu_engineering_agent.budget.read_spend_page",
                         side_effect=BudgetError("fixture unavailable")), \
-                mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process) as popen:
+                native_process_fixture(self,answer="done") as (popen,_):
             with self.assertRaises(feishu_codex_bot.CodexOutcomeUnknown):
                 runner.run(job)
             with self.assertRaises(feishu_codex_bot.FeishuCodexError):
@@ -528,19 +491,15 @@ class FeishuAgentMCPTests(unittest.TestCase):
     def test_after_budget_state_permission_error_is_unknown(self):
         intake, job = self.queued_job()
         runner = feishu_codex_bot.CodexRunner(intake.config)
-        process = mock.Mock(returncode=0)
-        process.communicate.return_value = ("done", "")
-        with mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process), \
+        with native_process_fixture(self,answer="done"), \
                 mock.patch.object(feishu_codex_bot, "StateStore",
                                   side_effect=[intake.store, intake.store, feishu_codex_bot.FeishuCodexError("private DB drift")]):
             with self.assertRaises(feishu_codex_bot.CodexOutcomeUnknown):
                 runner.run(job)
 
-    def test_ephemeral_cli_nonzero_exit_is_unknown(self):
+    def test_native_cli_nonzero_exit_is_unknown(self):
         intake, job = self.queued_job()
-        process = mock.Mock(returncode=1)
-        process.communicate.return_value = ("partial output", "fixture failure")
-        with mock.patch.object(feishu_codex_bot.subprocess, "Popen", return_value=process):
+        with native_process_fixture(self,case="nonzero"):
             with self.assertRaises(feishu_codex_bot.CodexOutcomeUnknown):
                 feishu_codex_bot.CodexRunner(intake.config).run(job)
 
