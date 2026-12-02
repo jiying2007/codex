@@ -26,7 +26,7 @@ from tools.codex_assets.feishu_engineering_agent.native_session import NativeSes
 
 MAX_SCHEMA = 64 * 1024 * 1024
 CLIENT_METHODS = frozenset((
-    "initialize", "thread/list", "thread/start", "thread/resume",
+    "initialize", "thread/list", "thread/start", "thread/resume", "thread/unsubscribe",
     "turn/start", "turn/steer", "turn/interrupt",
 ))
 SERVER_METHODS = frozenset((
@@ -107,14 +107,14 @@ def observe_readonly(connection, timeout):
     return {"initialize": True, "empty_thread_list": True}
 
 
-def _stop(process):
+def _stop(process, grace=2):
     try:
         if process.stdin is not None:
             process.stdin.close()
     except OSError:
         pass
     try:
-        process.wait(timeout=2)
+        process.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -142,7 +142,9 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False):
                         session.initialize(timeout=timeout)
                         session.open_thread(cwd="/work", model="gpt-5.4", provider="openai",
                                             mode="read-only", timeout=timeout)
+                        session.release_thread(timeout=timeout)
                         result = {"initialize": True, "isolated_thread_created": True,
+                                  "thread_released": True,
                                   "effective_policy_verified": True, "turn_started": False}
                     else:
                         result = observe_readonly(connection, timeout)
@@ -151,7 +153,7 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False):
             except (RpcFault, NativeTurnError) as exc:
                 raise ProbeError(str(exc)) from None
             finally:
-                exit_code = _stop(proc)
+                exit_code = _stop(proc, grace=10 if exercise_thread else 2)
             if exit_code != 0:
                 raise ProbeError("rpc_shutdown_failed")
             return result
