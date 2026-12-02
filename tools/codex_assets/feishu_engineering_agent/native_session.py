@@ -26,6 +26,21 @@ MAX_TEXT = 48000
 MAX_RESULT_TEXT = 12000
 
 
+def native_server_args(config, accounting_id=None):
+    """One production and qualification command constructor, no exec fallback."""
+    from .budget import provider_overrides, provider_session_overrides
+    args = provider_overrides(config)
+    if accounting_id is not None:
+        args.extend(provider_session_overrides(accounting_id))
+    return args + [
+        "-c", 'approval_policy="on-request"',
+        "-c", 'sandbox_workspace_write.network_access=false',
+        "-c", 'shell_environment_policy.inherit="none"',
+        "-c", 'shell_environment_policy.include_only=["PATH","HOME","LANG","LC_ALL","LC_CTYPE","TERM","TMPDIR"]',
+        "app-server", "--listen", "stdio://",
+    ]
+
+
 class NativeTurnError(RuntimeError):
     """Native effect may be unknown; never automatically replay a paid turn."""
 
