@@ -2381,12 +2381,13 @@ class FeishuCodexBot:
             reply = "研发链接处理异常；未启动 Codex。"
         self._send_link_reply(inbound, reply)
 
-    def _attachment_action(self, inbound, topic, allowed, direct, attachment):
+    def _attachment_action(self, inbound, topic, allowed, direct, attachment, reservation):
         from .feishu_engineering_agent.attachments import AttachmentError
         try:
             if attachment is not None:
                 identity, status = self._attachments.receive(
-                    inbound, topic, allowed, direct, attachment, self.transport.open_resource)
+                    inbound, topic, allowed, direct, attachment, self.transport.open_resource,
+                    reservation=reservation)
                 if status == "ready":
                     reply = ("附件已接收并校验，ID=" + identity +
                              "。请在本话题选择仓库（若未选择）并发送明确研发要求；附件本身不启动模型。")
@@ -2432,13 +2433,22 @@ class FeishuCodexBot:
         if not self._attachment_slots.acquire(blocking=False):
             self._send_safe(inbound.chat, "附件通道繁忙；请稍后发送新消息。未启动模型。", inbound.event_id)
             return
+        reservation = None
         try:
+            # Persist reservation before returning the SDK callback so a
+            # following explicit task cannot race ahead of file receipt.
+            if attachment is not None:
+                reservation = self._attachments.reserve(inbound, topic, allowed, direct, attachment)
             threading.Thread(target=self._attachment_action,
-                args=(inbound, topic, allowed, direct, attachment),
+                args=(inbound, topic, allowed, direct, attachment, reservation),
                 name="feishu-attachment-io", daemon=True).start()
         except Exception:
-            self._attachment_slots.release()
-            self._send_safe(inbound.chat, "附件通道启动失败；未启动模型。", inbound.event_id)
+            try:
+                if reservation is not None and reservation[2]:
+                    self._attachments.abandon_reservation(reservation[0])
+            finally:
+                self._attachment_slots.release()
+            self._send_safe(inbound.chat, "附件通道启动或范围核验失败；未启动模型。", inbound.event_id)
 
     def on_message(self, data: Any) -> None:
         """One authenticated Feishu ingress; no global command fallback."""
