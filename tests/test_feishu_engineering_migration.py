@@ -294,6 +294,36 @@ class MigrationContractTest(unittest.TestCase):
         with self.assertRaisesRegex(MigrationRejected, "snapshot linkage mismatch"):
             self.plan.backup(self.root / "mismatched-backup")
 
+    def test_optional_sqlite_sidecars_may_disappear_but_main_db_must_exist(self):
+        from tools.codex_assets.feishu_engineering_agent.migration import _private_database
+        wal = self.db.with_name(self.db.name+"-wal")
+        shm = self.db.with_name(self.db.name+"-shm")
+        # Force the exact existence-check/lstat race independently of scheduling.
+        # A stat of a disappearing optional sidecar must not fail intake.
+        for path in (wal,shm):
+            path.write_bytes(b"fixture")
+            path.chmod(0o600)
+        lstat = pathlib.Path.lstat
+        def disappearing(path,*args,**kwargs):
+            if path in (wal,shm):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                raise FileNotFoundError(str(path))
+            return lstat(path,*args,**kwargs)
+        with mock.patch.object(pathlib.Path,"lstat",disappearing):
+            _private_database(self.db)
+        self.assertTrue(self.db.exists())
+        # A dangling sidecar symlink is present and unsafe, never optional.
+        wal.symlink_to(self.root/"missing-target")
+        with self.assertRaisesRegex(MigrationRejected,"owner-private"):
+            _private_database(self.db)
+        wal.unlink()
+        self.db.unlink()
+        with self.assertRaisesRegex(MigrationRejected,"required private source file is missing"):
+            _private_database(self.db)
+
     def test_wal_and_shm_must_be_private_before_reading_or_backing_up(self):
         with contextlib.closing(sqlite3.connect(str(self.db))) as db:
             db.execute("PRAGMA journal_mode=WAL")
