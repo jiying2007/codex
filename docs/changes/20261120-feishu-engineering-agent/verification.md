@@ -11,10 +11,12 @@
 | #105 | c6b7a3f5d9730d848e5baf334e21fea544a08259 | 10/10，三 Python 各881项，零失败/错误/跳过 | [全量](https://github.com/jiying2007/codex/actions/runs/46824440952)、[真实原生命令和附件](https://github.com/jiying2007/codex/actions/runs/46824440915) |
 | #106 | c6654d8cb69a88c8e3c38885a67ca4eb73211c11 | 9/9，三 Python 各885项，零失败/错误/跳过 | [全量](https://github.com/jiying2007/codex/actions/runs/46825331883) |
 | #107 | ad17bc2ae7e3bce2d094b28852880c02c406b115 | 10/10，三 Python 各886项，零失败/错误/跳过 | [全量](https://github.com/jiying2007/codex/actions/runs/46827254821)、[实际原生回合/问答/拒绝](https://github.com/jiying2007/codex/actions/runs/46827254817) |
+| #108 | 609b8502119714fa6cab08bd1e548bcbf5eb3b7a | 9/9，三 Python 各887项，零失败/错误/跳过 | [全量](https://github.com/jiying2007/codex/actions/runs/46828189608) |
+| #109 | e633ff1e58cdd043c5c01732a743a766df9cecb6 | 10/10，三 Python 各890项，零失败/错误/跳过 | [全量](https://github.com/jiying2007/codex/actions/runs/46828895303)、[原生参考](https://github.com/jiying2007/codex/actions/runs/46828895194) |
 
 #107 精确 head c9ecc8f922939aeeecafc984ccfb7954a360dfe1，受测 merge preview 73095c48b82e71b001d6ea3b37945fc238a825f8 与候选无文件差异。官方 Codex 0.169.0 原生进程实际完成三次合成 Turn，5 次本地 scripted Responses 请求，跨进程 Thread 续接、历史和独立账务 Header 核对成功；默认模式原生用户问答与结构化答案确实抵达原生工具，原生命令审批拒绝及实际未执行标记核验通过。真实模型调用 0。不是生产飞书、网关、硬限额或模型质量验收。#107 首次全量 fixture 路径选择错误已修复，原失败记录 [46826222204](https://github.com/jiying2007/codex/actions/runs/46826222204) 保留。
 
-当前待验证的 #108 为一次性本机摘要交接（不接管 Thread）；目标主机预检扩展候选尚需精确 CI。真实主机部署、真实飞书及独立付费、权限扩大、持续 Goal、CLI/TUI 多端控制、真实跨仓及设备交付均 NOT_RUN。没有调用共享额度、修改生产服务或伪造现场回执。
+已合并 #108 一次性本机摘要交接（不接管 Thread）和 #109 目标主机预检扩展。#110 为完成通知原子 outbox 与本机停止候选，精确 CI 需独立核验；首次回归旧 queued-only 测试调用失败见 [46830842758](https://github.com/jiying2007/codex/actions/runs/46830842758)，未保留兼容入口。真实主机部署、真实飞书及独立付费、权限扩大、持续 Goal、CLI/TUI 多端控制、真实跨仓及设备交付均 NOT_RUN。没有调用共享额度、修改生产服务或伪造现场回执。
 
 ## 已核对的历史基线
 
