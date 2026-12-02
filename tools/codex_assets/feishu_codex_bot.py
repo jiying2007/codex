@@ -168,6 +168,7 @@ class RepositoryPolicy:
     github_publish_enabled: bool = False
     document_read_urls: FrozenSet[str] = frozenset()
     native_goal_token_budget: int = 0
+    native_goal_gateway_evidence_sha256: str = ""
 
     @property
     def edit_enabled(self) -> bool:
@@ -341,9 +342,14 @@ class BotConfig:
                 raise FeishuCodexError(f"仓库 {alias} 文档授权链接无效") from None
             from .feishu_engineering_agent.native_session import valid_goal_budget
             goal_budget=item.get("native_goal_token_budget",0)
+            goal_evidence=item.get("native_goal_gateway_evidence_sha256","")
             if type(goal_budget) is not int or (goal_budget!=0 and
                     (not valid_goal_budget(goal_budget) or "edit" not in modes or not commit_raw)):
                 raise FeishuCodexError("native_goal_token_budget 必须为0或1000至200000；需要隔离编辑及受控提交")
+            if (not isinstance(goal_evidence,str) or
+                    (goal_budget and (not re.fullmatch(r"[a-f0-9]{64}",goal_evidence) or goal_evidence=="0"*64))
+                    or (not goal_budget and goal_evidence)):
+                raise FeishuCodexError("native_goal_gateway_evidence_sha256 必须引用操作者已核对的独立网关资格证据；默认不启用")
             repositories[alias] = RepositoryPolicy(
                 alias=alias,
                 path=path,
@@ -362,6 +368,7 @@ class BotConfig:
                 github_publish_enabled=github_publish_enabled,
                 document_read_urls=document_read_urls,
                 native_goal_token_budget=goal_budget,
+                native_goal_gateway_evidence_sha256=goal_evidence,
             )
 
         default_repo = str(payload.get("default_repo", "")).strip()
@@ -629,7 +636,8 @@ def engineering_policy_digest(config: BotConfig, repository: RepositoryPolicy,
         codex_bin=config.codex_bin,
         budget_policy=(config.agent_budget_backend, config.agent_budget_max_usd,
                        config.agent_budget_key_alias, config.agent_model) + (
-                           ("native_goal_token_budget="+str(repository.native_goal_token_budget),)
+                           ("native_goal_token_budget="+str(repository.native_goal_token_budget),
+                            "native_goal_gateway_evidence_sha256="+repository.native_goal_gateway_evidence_sha256)
                            if repository.native_goal_token_budget else ()),
         isolation_bin=str(config.isolation_bin),
         deny_push_hooks_path=str(config.deny_push_hooks_path),
@@ -1808,7 +1816,9 @@ class CodexRunner:
         goal_budget=goal["token_budget"] if goal is not None else 0
         if goal is not None and (not persistent_session or remote_goal is None or resume_target is not None
                 or job.mode!="edit" or goal["objective_sha256"] or not valid_goal_budget(goal_budget)
-                or repository.native_goal_token_budget!=goal_budget):
+                or repository.native_goal_token_budget!=goal_budget
+                or not re.fullmatch(r"[a-f0-9]{64}",repository.native_goal_gateway_evidence_sha256)
+                or repository.native_goal_gateway_evidence_sha256=="0"*64):
             raise FeishuCodexError("原生 Goal 未取得明确持久准入或预算发生变化")
         try:
             codex_arguments=native_server_args(self.config,goal_token_budget=goal_budget)
