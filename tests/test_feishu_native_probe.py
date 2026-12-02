@@ -175,7 +175,7 @@ class NativeProbeTests(unittest.TestCase):
                 if stage=="permission":
                     evidence.update(requests=3,verified_requests=3,permission_tool_advertised=True,
                                     scoped_grant_observed=True,file_command_observed=True)
-                    (root/"fixture-work/permission-reference.log").write_bytes(b"approved-reference")
+                    (root/"fixture-work/permission-output/reference.log").write_bytes(b"approved-reference")
                 (root/"fixture-work"/("turn-fixture-"+stage+".json")).write_text(json.dumps(evidence),encoding="utf-8")
                 return {"turn_started":True,"thread_released":True,
                         "fixture_thread_id":"permission-thread" if stage=="permission" else ("goal-thread" if stage=="goal" else ("new-thread" if stage=="interaction" else exact)),
