@@ -9,7 +9,7 @@
 | `engineering_enabled` | 飞书链接、自然语言与话题入口 | 代码默认关闭；示例开启后可先使用无模型关联 |
 | `agent_intake_enabled` | 同一队列的独立模型执行准入，包括本机 MCP | 默认 `false`；开启还须通过独立身份、预算与仓库授权 |
 | `repositories.<alias>.agent_allowed_modes` | 逐仓允许的 Agent 模式 | 默认空；必须是 `allowed_modes` 的子集 |
-| `worker_count` | 已有 Worker 数量 | 默认 1；同仓始终串行，增加前须核验独立工作区与网关并发预算 |
+| `worker_count` | 已有队列消费及控制线程数量 | 默认 1；同一独立计费身份目前全部仓库串行执行，增加 Worker 不增加模型并发 |
 
 `explain`、`review` 使用只读仓库与 Codex `read-only` 沙箱。Agent `edit` 必须设置 `edit_strategy=worktree`、独立 `worktree_root` 和 `commit_enabled=true`；验证通过后生成本地提交。没有自动 push、PR 创建、合并、发布、设备烧录或原工单关闭。
 
@@ -60,13 +60,14 @@ https://project.feishu.cn/example-space/issue/detail/1000000001
 
 在当前授权话题收到原生问题后：
 
+- `/sessions` 查看当前 chat 内本人最近 30 个授权话题/仓库的任务状态及待确认数量；回到对应原话题控制，不猜测最后任务；
 - `/pending` 查询仍有效的原生交互；
 - `/answer <32位确认ID> {"问题ID":"原生选项标签或允许的自定义回答"}` 回答非敏感原生问题；
 - `/deny <确认ID>` 拒绝命令、文件、权限或 MCP 请求；
 - `/steer <任务ID> <补充要求>` 精确干预活动回合；
 - `/cancel` 请求原生 interrupt；无可用回合时仅终止该隔离进程，不能据此推断没有费用或改动。
 
-确认绑定当前 tenant/chat/actor/topic/repo、策略摘要、运行代次、Thread/Turn、原生请求ID及参数SHA256，5分钟内单次消费。请求解除、超时、重启后旧确认拒绝，发送成功不等于底层操作完成。原生秘密问题不经飞书回答。
+确认绑定当前 tenant/chat/actor/topic/repo、策略摘要、运行代次、Thread/Turn、原生请求ID及参数SHA256，5分钟内单次消费；到期仍无原生解除回执则终止本次原生运行、记录 UNKNOWN，禁止盲目重放。实际 turn/started 到达即持久化精确 Turn ID 并发送固定进度通知，流式增量不挤占审批及终态回执队列。请求解除、超时、重启后旧确认拒绝，发送成功不等于底层操作完成。原生秘密问题不经飞书回答。
 
 当前外层沙箱含独立模型运行身份，不能让原生 accept 放宽内层沙箱。因此 `/approve` 明确拒绝权限扩张，普通已授权研发可在内层沙箱自动执行。若需启用更高权限命令、外部工具或发布，必须另行实现和验收不可绕过的独立控制边界，不允许用聊天授权直接替代。
 
@@ -169,7 +170,7 @@ rtk bash ~/codex/scripts/feishu-codex-bot.sh check-budget --env-file /srv/feishu
 
 费用回执不保存完整网关日志、提示、响应或 metadata。查询完整且已有记录时保存 Decimal 请求小计和摘要；完整查询但日志尚未到达时保存 `request_observation=pending`、金额 `null`，允许本地任务完成；身份、金额、分页或读取失败则保存最小 `unknown` 回执并禁止自动重放。所有这些观察均保持 `settlement=pending`。请求小计、空列表、两次稳定查询和进程结束都不构成最终结算屏障。
 
-**累计 spend 不是单任务最终费用，也不是在途请求的原子硬限额。** 网关的独占 key、请求级预算拒绝、在途预留、异步消费入账和最终账单对账仍需实际验证；当前真实计费验证状态为 `NOT_RUN`。默认单 Worker 也不能证明不会超额。通过 `check` 或单元测试不授予模型调用权限。
+**累计 spend 不是单任务最终费用，也不是在途请求的原子硬限额。** 网关的独占 key、请求级预算拒绝、在途预留、异步消费入账和最终账单对账仍需实际验证；当前真实计费验证状态为 `NOT_RUN`。当前即使配置多 Worker，也强制共享独立计费身份的任务串行；这仍不能证明远端网关独占及硬预算不会超额。通过 `check` 或单元测试不授予模型调用权限。
 
 ## 6. 队列、交付与运行
 
