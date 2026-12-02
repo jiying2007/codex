@@ -158,8 +158,8 @@ class CutoverPreflightTests(unittest.TestCase):
              "production_args_workspace_thread")}
         rpc["synthetic_turns"]={name:True for name in ("native_turn_completed","native_thread_resumed",
              "native_history_observed","accounting_header_verified","native_question_answered",
-             "native_command_declined","native_declined_command_not_executed")}
-        rpc["synthetic_turns"].update(real_model_calls=0,synthetic_responses=5)
+             "native_command_declined","native_declined_command_not_executed","native_goal_completed")}
+        rpc["synthetic_turns"].update(real_model_calls=0,synthetic_responses=8,native_goal_turn_count=2)
         receipt={"status":"PASS","production_qualified":False,"model_calls":0,"codex_version":"codex-cli 0.169.0",
                  "rpc":rpc,"schema":{name:{"missing":[],"sha256":"a"*64} for name in
                      ("ClientRequest","ServerRequest","ServerNotification")},
