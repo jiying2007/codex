@@ -188,6 +188,7 @@ def _stop(process):
         process.wait(timeout=3)
     if process.stdout is not None:
         process.stdout.close()
+    return process.returncode
 
 
 def observe_rpc(argv, timeout, env):
@@ -195,9 +196,12 @@ def observe_rpc(argv, timeout, env):
                             stderr=subprocess.DEVNULL, env=env, bufsize=0,
                             start_new_session=True)
     try:
-        return ReadOnlyRPC(proc, timeout).observe()
+        result = ReadOnlyRPC(proc, timeout).observe()
     finally:
-        _stop(proc)
+        exit_code = _stop(proc)
+    if exit_code != 0:
+        raise ProbeError("rpc_shutdown_failed")
+    return result
 
 
 def sandbox_prefix(bwrap, codex, work):
