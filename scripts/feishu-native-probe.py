@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """G0: offline, credential-free Codex App Server protocol observation.
 
-This probe never starts a turn and never touches the Bot DB. Optional thread
+This probe never calls a real model or touches the Bot DB. Optional fixture
+turns use a fixed synthetic loopback Responses endpoint in a private network
+namespace. Optional thread
 exercise creates only a disposable isolated native thread. Optional sandbox
 exercise runs fixed synthetic commands through native command/exec.
 Run against a trusted standalone native Codex executable on the deployment host.
@@ -180,7 +182,7 @@ def exercise_command_sandbox(connection, timeout, diagnostic=False):
     return observations
 
 
-def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exercise_mode="read-only", provider="openai", exercise_sandbox=False):
+def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exercise_mode="read-only", provider="openai", exercise_sandbox=False, fixture_turn=None):
     # Keep stderr private by default. Diagnostic output is opt-in and intended
     # for the credential-free reference runner; never publish live Bot logs.
     with tempfile.TemporaryFile(mode="w+b") as errors:
@@ -194,15 +196,27 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                     if exercise_thread:
                         session = NativeSession(connection)
                         session.initialize(timeout=timeout)
-                        session.open_thread(cwd="/work", model="gpt-5.4", provider=provider,
-                                            mode=exercise_mode, timeout=timeout)
+                        binding = session.open_thread(cwd="/work", model="gpt-5.4", provider=provider,
+                                            mode=exercise_mode, resume_id=fixture_turn[0] if fixture_turn else None,
+                                            timeout=timeout)
                         command_observations = exercise_command_sandbox(connection,timeout,diagnostic) if exercise_sandbox else None
+                        fixture_receipt = None
+                        if fixture_turn is not None:
+                            fixture_receipt = session.run_turn(fixture_turn[1],authorize=lambda candidate:candidate==binding,
+                                on_request=lambda *_:False,timeout=timeout)
+                            if (fixture_receipt.thread_id!=binding.thread_id or fixture_receipt.status!="completed"
+                                    or fixture_receipt.text!=fixture_turn[2]):
+                                raise ProbeError("synthetic_turn_receipt_mismatch")
                         session.release_thread(timeout=timeout)
                         result = {"initialize": True, "isolated_thread_created": True,
                                   "thread_released": True,
                                   "effective_policy_verified": True, "turn_started": False}
                         if command_observations is not None:
                             result["native_command_sandbox"] = command_observations
+                        if fixture_receipt is not None:
+                            result["fixture_thread_id"] = binding.thread_id
+                            result["fixture_turn_id"] = fixture_receipt.turn_id
+                            result["turn_started"] = True
                     else:
                         result = observe_readonly(connection, timeout)
                 finally:
@@ -264,7 +278,50 @@ def prepare_private_home(work):
     (work / "schemas").mkdir(mode=0o700)
 
 
-def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_sandbox=False):
+def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
+    """Real CLI, two accounting generations, scripted local model response only."""
+    work = root/"fixture-work"
+    work.mkdir(mode=0o700)
+    prepare_private_home(work)
+    fixture_script = Path(__file__).resolve().with_name("feishu-native-model-fixture.py")
+    if not fixture_script.is_file() or fixture_script.is_symlink():
+        raise ProbeError("missing_synthetic_model_fixture")
+    prefix = sandbox_prefix(bwrap,codex,work)
+    prefix = prefix[:-2]+["--ro-bind",str(fixture_script),"/probe/model-fixture.py",
+                         "--","/usr/bin/python3","-I","-B","/probe/model-fixture.py"]
+    config = SimpleNamespace(agent_budget_backend="litellm",
+        agent_billing_source="external_gateway",agent_openai_api_key=str(0),
+        agent_budget_key_alias="fixture",agent_model="gpt-5.4",
+        agent_openai_base_url="http://127.0.0.1:18765/v1",agent_budget_max_usd="1")
+    thread_id = None
+    prior_turn = None
+    for stage,account,input_text,output_text in (
+        ("first","018f0000-0000-4000-8000-000000000021","FEISHU_REFERENCE_FIRST_INPUT","FEISHU_REFERENCE_FIRST_OUTPUT"),
+        ("second","018f0000-0000-4000-8000-000000000022","FEISHU_REFERENCE_SECOND_INPUT","FEISHU_REFERENCE_SECOND_OUTPUT"),
+    ):
+        observed = observe_rpc(prefix+[stage]+native_server_args(config,account),
+            timeout,env,diagnostic,exercise_thread=True,provider="feishu_agent_gateway",
+            fixture_turn=(thread_id,input_text,output_text))
+        if (not observed.get("turn_started") or not observed.get("thread_released")
+                or (thread_id is not None and observed["fixture_thread_id"]!=thread_id)
+                or (prior_turn is not None and observed["fixture_turn_id"]==prior_turn)):
+            raise ProbeError("synthetic_native_resume_mismatch")
+        thread_id,prior_turn = observed["fixture_thread_id"],observed["fixture_turn_id"]
+        path = work/("turn-fixture-"+stage+".json")
+        if not path.is_file() or path.stat().st_size>4096:
+            raise ProbeError("synthetic_gateway_receipt_missing")
+        try:
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError,OSError):
+            raise ProbeError("synthetic_gateway_receipt_invalid") from None
+        if receipt!={"requests":1,"header_verified":True,"history_verified":True}:
+            raise ProbeError("synthetic_gateway_receipt_mismatch")
+    return {"native_turn_completed":True,"native_thread_resumed":True,
+            "native_history_observed":True,"accounting_header_verified":True,
+            "synthetic_responses":2,"real_model_calls":0}
+
+
+def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_sandbox=False, exercise_turn_fixture=False):
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise ProbeError("bubblewrap_unavailable")
@@ -325,6 +382,8 @@ def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_
                 rpc["native_command_host_bytes_verified"] = True
                 rpc["native_attachment_read_only_verified"] = True
                 rpc["native_artifact_stage_write_verified"] = True
+        if exercise_turn_fixture:
+            rpc["synthetic_turns"] = exercise_synthetic_turns(Path(bwrap).resolve(),codex,Path(root),timeout,env,diagnostic)
         return {
             "codex_version": version.decode("ascii").strip(),
             "schema": schemas,
@@ -349,13 +408,15 @@ def main():
                         help="create disposable isolated read-only and workspace-write threads, no model turn")
     parser.add_argument("--exercise-sandbox",action="store_true",
                         help="fixed credential-free native command sandbox tests; requires --exercise-thread")
+    parser.add_argument("--exercise-turn-fixture",action="store_true",
+                        help="real CLI turns against an isolated synthetic loopback endpoint, no real model")
     args = parser.parse_args()
-    if args.exercise_sandbox and not args.exercise_thread:
-        parser.error("--exercise-sandbox requires --exercise-thread")
+    if (args.exercise_sandbox or args.exercise_turn_fixture) and not args.exercise_thread:
+        parser.error("sandbox and synthetic turn exercises require --exercise-thread")
     if not 1 <= args.timeout <= 120:
         parser.error("--timeout must be 1..120 seconds")
     try:
-        result = probe(args.codex_bin, args.timeout, args.diagnostic, args.exercise_thread,args.exercise_sandbox)
+        result = probe(args.codex_bin, args.timeout, args.diagnostic, args.exercise_thread,args.exercise_sandbox,args.exercise_turn_fixture)
     except (ProbeError, OSError, subprocess.SubprocessError) as exc:
         result = {"status": "BLOCKED", "reason": str(exc) if isinstance(exc, ProbeError)
                   else type(exc).__name__, "model_calls": 0, "production_qualified": False}
