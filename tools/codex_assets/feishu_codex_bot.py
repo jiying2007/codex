@@ -2193,11 +2193,13 @@ class FeishuTransport:
             return DocumentReader(self._document_get).read(parse_document_url(source.value))
         raise FeishuCodexError("研发上下文只接受已授权文档来源")
 
-    def start(self, callback: Callable[[Any], None]) -> None:
+    def start(self, callback: Callable[[Any], None], recall_callback: Optional[Callable[[Any], None]] = None) -> None:
         builder = (
             self.lark.EventDispatcherHandler.builder("", "")
             .register_p2_im_message_receive_v1(callback)
         )
+        if recall_callback is not None:
+            builder = builder.register_p2_im_message_recalled_v1(recall_callback)
         handler = builder.build()
         client = self.lark.ws.Client(
             self.config.app_id,
@@ -2615,6 +2617,28 @@ class FeishuCodexBot:
             self._native_control_slots.release()
             self._send_safe(inbound.chat,"原生控制启动失败；本次未发送。",inbound.event_id)
 
+    def on_recalled(self, data: Any) -> None:
+        """SDK-authenticated message recall; no model or broad chat-history read."""
+        if self._attachments is None:
+            return
+        event = getattr(data,"event",None)
+        tenant = getattr(getattr(data,"header",None),"tenant_key",None)
+        chat = getattr(event,"chat_id",None)
+        message_id = getattr(event,"message_id",None)
+        if chat != self.config.target_chat_id:
+            return
+        try:
+            affected = self._attachments.recall_message(tenant,chat,message_id)
+            for row in affected:
+                if row["status"]=="running":
+                    self.runner.cancel_task(row["id"],row["sender_open_id"])
+                else:
+                    self.spool.discard(row["id"])
+        except Exception:
+            # Do not print raw SDK events, file identities or credentials.
+            # A failed persistent recall must be visible to the operator.
+            print("[ERROR] attachment_recall_not_fully_reconciled",flush=True)
+
     def on_message(self, data: Any) -> None:
         """One authenticated Feishu ingress; no global command fallback."""
         from .feishu_engineering_agent.models import InboundEvent, IntakeRejected
@@ -2810,7 +2834,7 @@ class FeishuCodexBot:
         for index in range(self.config.worker_count):
             threading.Thread(target=self.worker, name=f"feishu-codex-worker-{index + 1}", daemon=True).start()
         threading.Thread(target=self._poll_pending, name="feishu-codex-pending", daemon=True).start()
-        self.transport.start(self.on_message)
+        self.transport.start(self.on_message, recall_callback=self.on_recalled if self._attachments is not None else None)
 
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
