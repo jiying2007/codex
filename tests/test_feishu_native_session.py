@@ -1,0 +1,214 @@
+"""Exact native turn lifecycle; no paid request or real external service."""
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+import os
+import subprocess
+import sys
+import unittest
+
+from tools.codex_assets.feishu_engineering_agent.native_rpc import NativeRpc
+from tools.codex_assets.feishu_engineering_agent.native_session import (
+    NativeSession, NativeTurnError,
+)
+
+THREAD = "018f0000-0000-7000-8000-000000000001"
+TURN = "018f0000-0000-7000-8000-000000000002"
+OTHER = "018f0000-0000-7000-8000-000000000003"
+SERVER = r"""
+import json, sys
+case, tid, turn, other = sys.argv[1:]
+def read():
+    return json.loads(sys.stdin.readline())
+def emit(value):
+    print(json.dumps(value), flush=True)
+def reply(request, result):
+    emit({"id": request["id"], "result": result})
+def event(method, **params):
+    emit({"method": method, "params": params})
+req = read()
+assert req["method"] == "initialize"
+reply(req, {"userAgent": "fixture"})
+assert read()["method"] == "initialized"
+req = read()
+assert req["method"] == ("thread/resume" if case == "resume" else "thread/start")
+assert req["params"]["approvalPolicy"] == "on-request"
+assert req["params"]["approvalsReviewer"] == "user"
+if case == "resume":
+    assert req["params"]["threadId"] == tid and req["params"]["excludeTurns"] is True
+assert req["params"]["cwd"] == "/work"
+assert req["params"]["modelProvider"] == "fixture-provider"
+assert req["params"]["sandbox"] == "read-only"
+reply(req, {"thread": {"id": tid, "cwd": "/work", "ephemeral": False,
+                       "modelProvider": "fixture-provider", "status": {"type": "idle"}},
+            "cwd": "/work", "model": "fixture-model", "modelProvider": "fixture-provider",
+            "approvalPolicy": "on-request", "approvalsReviewer": "user",
+            "sandbox": {"type": "readOnly", "networkAccess": case == "unsafe"}})
+if case in ("unsafe", "no_turn", "resume"):
+    assert not sys.stdin.readline()
+    sys.exit(0)
+req = read()
+assert req["method"] == "turn/start"
+assert req["params"]["threadId"] == tid
+assert req["params"]["input"] == [{"type": "text", "text": "fixture task", "text_elements": []}]
+def started():
+    event("turn/started", threadId=tid, turn={"id": turn, "status": "inProgress", "items": []})
+def completed(status="completed"):
+    event("turn/completed", threadId=tid,
+          turn={"id": turn, "status": status, "items": [], "error": None})
+if case == "bad_start":
+    started()
+    reply(req, {"turn": {"id": other, "status": "inProgress"}})
+elif case == "early_done":
+    started()
+    completed()
+    reply(req, {"turn": {"id": turn, "status": "completed"}})
+else:
+    started()
+    reply(req, {"turn": {"id": turn, "status": "inProgress"}})
+    if case in ("interactive", "unrouted", "foreign_request", "unresolved"):
+        emit({"id": 9, "method": "item/commandExecution/requestApproval",
+              "params": {"threadId": other if case == "foreign_request" else tid,
+                         "turnId": turn, "command": "fixture-only"}})
+        if case == "interactive":
+            control = read()
+            assert control["method"] == "turn/steer"
+            assert control["params"]["expectedTurnId"] == turn
+            reply(control, {"turnId": turn})
+            assert read() == {"id": 9, "result": {"decision": "decline"}}
+            event("serverRequest/resolved", threadId=tid, requestId=9)
+        if case == "unresolved":
+            completed()
+    if case == "interrupt":
+        control = read()
+        assert control["method"] == "turn/interrupt"
+        assert control["params"] == {"threadId": tid, "turnId": turn}
+        reply(control, {})
+        completed("interrupted")
+    elif case in ("interactive", "normal", "failed"):
+        event("item/completed", threadId=other, turnId=other,
+              item={"type": "agentMessage", "text": "foreign"})
+        event("item/completed", threadId=tid, turnId=turn,
+              item={"type": "commandExecution", "aggregatedOutput": "private tool output"})
+        event("item/completed", threadId=tid, turnId=turn,
+              item={"type": "agentMessage", "text": "progress", "phase": "commentary"})
+        event("item/completed", threadId=tid, turnId=turn,
+              item={"type": "agentMessage", "text": "result", "phase": "final_answer"})
+        completed("failed" if case == "failed" else "completed")
+assert not sys.stdin.readline()
+"""
+
+
+@contextmanager
+def session(case):
+    process = subprocess.Popen([sys.executable, "-u", "-c", SERVER, case, THREAD, TURN, OTHER],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, env={"PATH": os.defpath}, bufsize=0)
+    rpc = NativeRpc(process, allow_server_requests=True)
+    value = NativeSession(rpc)
+    try:
+        value.initialize(timeout=3)
+        yield value
+    finally:
+        rpc.close()
+        process.stdin.close()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+        process.stdout.close()
+
+
+def bind(value, resume_id=None):
+    return value.open_thread(cwd="/work", model="fixture-model", provider="fixture-provider",
+                             mode="read-only", resume_id=resume_id, timeout=3)
+
+
+def execute(value, on_request=lambda *_: False, authorize=lambda _: True):
+    return value.run_turn("fixture task", authorize=authorize, on_request=on_request, timeout=3)
+
+
+class NativeSessionTests(unittest.TestCase):
+    def test_completed_and_failed_receipts_are_distinct_and_tool_logs_excluded(self):
+        for case, status in (("normal", "completed"), ("failed", "failed")):
+            with self.subTest(case=case), session(case) as value:
+                self.assertEqual(bind(value).thread_id, THREAD)
+                receipt = execute(value)
+                self.assertEqual((receipt.thread_id, receipt.turn_id, receipt.status, receipt.text),
+                                 (THREAD, TURN, status, "result"))
+                with self.assertRaisesRegex(NativeTurnError, "invalid_turn_start_state"):
+                    execute(value)
+
+    def test_resume_exact_identity_and_unsafe_policy(self):
+        with session("resume") as value:
+            self.assertEqual(bind(value, THREAD).thread_id, THREAD)
+        with session("unsafe") as value:
+            with self.assertRaisesRegex(NativeTurnError, "thread_policy_or_identity_mismatch"):
+                bind(value)
+
+    def test_no_paid_turn_without_authorization(self):
+        with session("no_turn") as value:
+            bind(value)
+            with self.assertRaisesRegex(NativeTurnError, "turn_not_authorized"):
+                execute(value, authorize=lambda _: False)
+
+    def test_terminal_before_start_ack_and_mismatch(self):
+        with session("early_done") as value:
+            bind(value)
+            self.assertEqual(execute(value).status, "completed")
+        with session("bad_start") as value:
+            bind(value)
+            with self.assertRaisesRegex(NativeTurnError, "turn_identity_mismatch"):
+                execute(value)
+
+    def test_interaction_and_live_steer(self):
+        with session("interactive") as value:
+            bind(value)
+            tokens = []
+            def route(token, params):
+                self.assertEqual(params["command"], "fixture-only")
+                tokens.append(token)
+                with self.assertRaisesRegex(NativeTurnError, "control_not_authorized"):
+                    value.steer("blocked", authorize=lambda *_: False)
+                value.steer("new requirement", authorize=lambda t, u, op:
+                            (t, u, op) == (THREAD, TURN, "steer"), timeout=2)
+                with self.assertRaisesRegex(NativeTurnError, "interaction_not_authorized"):
+                    value.respond(token, {"decision": "accept"}, authorize=lambda *_: False)
+                value.respond(token, {"decision": "decline"}, authorize=lambda *_: True, timeout=2)
+                with self.assertRaisesRegex(NativeTurnError, "interaction_scope_mismatch"):
+                    value.respond(token, {"decision": "accept"}, authorize=lambda *_: True)
+                return True
+            self.assertEqual(execute(value, on_request=route).status, "completed")
+            self.assertEqual(len(tokens), 1)
+
+    def test_unrouted_foreign_and_unresolved_request_fail_closed(self):
+        for case, reason, route in (
+            ("unrouted", "interaction_not_routed", lambda *_: False),
+            ("foreign_request", "unexpected_interaction_scope", lambda *_: True),
+            ("unresolved", "terminal_with_unresolved_interactions", lambda *_: True),
+        ):
+            with self.subTest(case=case), session(case) as value:
+                bind(value)
+                with self.assertRaisesRegex(NativeTurnError, reason):
+                    execute(value, on_request=route)
+
+    def test_interrupt_uses_exact_active_turn(self):
+        with session("interrupt") as value, ThreadPoolExecutor(max_workers=1) as pool:
+            bind(value)
+            pending = pool.submit(execute, value)
+            import time
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    value.interrupt(authorize=lambda t, u, op:
+                                    (t, u, op) == (THREAD, TURN, "interrupt"), timeout=2)
+                    break
+                except NativeTurnError as exc:
+                    if str(exc) != "no_active_turn":
+                        raise
+                    time.sleep(.01)
+            self.assertEqual(pending.result(timeout=3).status, "interrupted")
+
+
+if __name__ == "__main__":
+    unittest.main()
