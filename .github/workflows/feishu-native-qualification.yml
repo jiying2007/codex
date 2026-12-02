@@ -6,6 +6,8 @@ on:
     paths:
       - scripts/feishu-native-probe.py
       - tests/test_feishu_native_probe.py
+      - tests/test_feishu_native_rpc.py
+      - tools/codex_assets/feishu_engineering_agent/native_rpc.py
       - .github/workflows/feishu-native-qualification.yml
   workflow_dispatch:
 
