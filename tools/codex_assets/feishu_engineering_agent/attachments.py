@@ -138,6 +138,10 @@ def ensure_schema(db):
             size INTEGER NOT NULL, sha256 TEXT NOT NULL,
             PRIMARY KEY(task_id,attachment_id)
         );
+        CREATE TABLE IF NOT EXISTS engineering_task_artifacts (
+            task_id INTEGER NOT NULL REFERENCES tasks(id),
+            attachment_id TEXT PRIMARY KEY REFERENCES engineering_attachments(attachment_id)
+        );
         CREATE TABLE IF NOT EXISTS engineering_attachment_sends (
             event_key TEXT PRIMARY KEY,
             attachment_id TEXT NOT NULL REFERENCES engineering_attachments(attachment_id),
@@ -172,7 +176,7 @@ def snapshot_inputs(db, context_id, repository):
                (repository, context_id, now))
     return list(db.execute(
         "SELECT attachment_id,name,size,sha256 FROM engineering_attachments "
-        "WHERE context_id=? AND repository=? AND state='ready' AND expires_at>? "
+        "WHERE context_id=? AND repository=? AND kind IN ('file','image') AND state='ready' AND expires_at>? "
         "ORDER BY attachment_id", (context_id, repository, now)))
 
 
@@ -402,9 +406,11 @@ class AttachmentStore:
 
     def list_files(self, event, topic, allowed):
         with self.store._connect() as db:
-            rows = db.execute("SELECT a.attachment_id,a.name,a.repository,a.state,a.size,a.expires_at "
+            rows = db.execute("SELECT a.attachment_id,a.name,a.repository,a.state,a.size,a.expires_at,a.kind "
                               "FROM engineering_attachments a JOIN engineering_contexts c ON a.context_id=c.context_id "
                               "WHERE a.tenant=? AND a.chat=? AND a.actor=? AND c.topic=? "
+                              "AND (a.kind!='artifact' OR EXISTS (SELECT 1 FROM engineering_task_artifacts g "
+                              "JOIN tasks t ON t.id=g.task_id WHERE g.attachment_id=a.attachment_id AND t.status='completed')) "
                               "ORDER BY a.created_at DESC LIMIT 50",
                               (event.tenant,event.chat,event.actor,topic)).fetchall()
         return [dict(r) for r in rows if not r["repository"] or r["repository"] in allowed]
@@ -422,6 +428,9 @@ class AttachmentStore:
                     or row["state"] != "ready" or row["expires_at"] <= int(time.time())
                     or not 0 < row["size"] <= MAX_OUTPUT):
                 raise AttachmentError("attachment_send_not_authorized_or_available")
+            if row["kind"] == "artifact" and not db.execute("SELECT 1 FROM engineering_task_artifacts g JOIN tasks t ON t.id=g.task_id "
+                    "WHERE g.attachment_id=? AND t.status='completed'",(identity,)).fetchone():
+                raise AttachmentError("artifact_task_not_completed")
             old = db.execute("SELECT * FROM engineering_attachment_sends WHERE event_key=?",
                              (event.event_key,)).fetchone()
             if old is not None:
