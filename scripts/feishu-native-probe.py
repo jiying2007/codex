@@ -191,7 +191,7 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                                 start_new_session=True)
         try:
             try:
-                connection = NativeRpc(proc)
+                connection = NativeRpc(proc,allow_server_requests=bool(fixture_turn and fixture_turn[1]=="FEISHU_REFERENCE_INTERACTION_INPUT"))
                 try:
                     if exercise_thread:
                         session = NativeSession(connection)
@@ -202,8 +202,28 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                         command_observations = exercise_command_sandbox(connection,timeout,diagnostic) if exercise_sandbox else None
                         fixture_receipt = None
                         if fixture_turn is not None:
+                            interactive = fixture_turn[1]=="FEISHU_REFERENCE_INTERACTION_INPUT"
+                            requests = []
+                            resolved = []
+                            def on_request(token,params):
+                                if not interactive:
+                                    return False
+                                from tools.codex_assets.feishu_engineering_agent.native_interactions import response_for, QUESTION, COMMAND
+                                if not requests and token.method==QUESTION:
+                                    action,body="answer",'{"route":"Option A"}'
+                                elif len(requests)==1 and token.method==COMMAND:
+                                    action,body="deny",""
+                                else:
+                                    return False
+                                response=response_for(token.method,params,action,body)
+                                requests.append(token.request_id)
+                                session.respond(token,response,authorize=lambda candidate,payload:
+                                    candidate==token and payload==response,timeout=min(timeout,10))
+                                return True
                             fixture_receipt = session.run_turn(fixture_turn[1],authorize=lambda candidate:candidate==binding,
-                                on_request=lambda *_:False,timeout=timeout)
+                                on_request=on_request,on_resolved=resolved.append,timeout=timeout)
+                            if interactive and (len(requests)!=2 or requests!=resolved):
+                                raise ProbeError("synthetic_interaction_resolution_mismatch")
                             if (fixture_receipt.thread_id!=binding.thread_id or fixture_receipt.status!="completed"
                                     or fixture_receipt.text!=fixture_turn[2]):
                                 raise ProbeError("synthetic_turn_receipt_mismatch")
@@ -217,6 +237,8 @@ def observe_rpc(argv, timeout, env, diagnostic=False, exercise_thread=False, exe
                             result["fixture_thread_id"] = binding.thread_id
                             result["fixture_turn_id"] = fixture_receipt.turn_id
                             result["turn_started"] = True
+                            if interactive:
+                                result["fixture_interaction_resolved"] = True
                     else:
                         result = observe_readonly(connection, timeout)
                 finally:
@@ -298,12 +320,16 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
     for stage,account,input_text,output_text in (
         ("first","018f0000-0000-4000-8000-000000000021","FEISHU_REFERENCE_FIRST_INPUT","FEISHU_REFERENCE_FIRST_OUTPUT"),
         ("second","018f0000-0000-4000-8000-000000000022","FEISHU_REFERENCE_SECOND_INPUT","FEISHU_REFERENCE_SECOND_OUTPUT"),
+        ("interaction","018f0000-0000-4000-8000-000000000023","FEISHU_REFERENCE_INTERACTION_INPUT","FEISHU_REFERENCE_INTERACTION_OUTPUT"),
     ):
+        resume_id=thread_id if stage=="second" else None
         observed = observe_rpc(prefix+[stage]+native_server_args(config,account),
             timeout,env,diagnostic,exercise_thread=True,provider="feishu_agent_gateway",
-            fixture_turn=(thread_id,input_text,output_text))
+            fixture_turn=(resume_id,input_text,output_text))
         if (not observed.get("turn_started") or not observed.get("thread_released")
-                or (thread_id is not None and observed["fixture_thread_id"]!=thread_id)
+                or (resume_id is not None and observed["fixture_thread_id"]!=resume_id)
+                or (stage=="interaction" and (observed["fixture_thread_id"]==thread_id or
+                    not observed.get("fixture_interaction_resolved")))
                 or (prior_turn is not None and observed["fixture_turn_id"]==prior_turn)):
             raise ProbeError("synthetic_native_resume_mismatch")
         thread_id,prior_turn = observed["fixture_thread_id"],observed["fixture_turn_id"]
@@ -314,11 +340,18 @@ def exercise_synthetic_turns(bwrap,codex,root,timeout,env,diagnostic):
             receipt = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError,OSError):
             raise ProbeError("synthetic_gateway_receipt_invalid") from None
-        if receipt!={"requests":1,"header_verified":True,"history_verified":True}:
+        expected={"requests":1,"verified_requests":1,"header_verified":True,"history_verified":True}
+        if stage=="interaction":
+            expected.update(requests=3,verified_requests=3,question_tool_advertised=True,
+                            answer_observed=True,decline_observed=True)
+        if receipt!=expected:
             raise ProbeError("synthetic_gateway_receipt_mismatch")
+    if (work/"forbidden-approval-marker").exists():
+        raise ProbeError("declined_command_executed")
     return {"native_turn_completed":True,"native_thread_resumed":True,
             "native_history_observed":True,"accounting_header_verified":True,
-            "synthetic_responses":2,"real_model_calls":0}
+            "native_question_answered":True,"native_command_declined":True,
+            "native_declined_command_not_executed":True,"synthetic_responses":5,"real_model_calls":0}
 
 
 def probe(codex_bin, timeout, diagnostic=False, exercise_thread=False, exercise_sandbox=False, exercise_turn_fixture=False):
