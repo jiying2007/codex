@@ -243,6 +243,15 @@ def sandbox_prefix(bwrap, codex, work):
     return argv
 
 
+def prepare_private_home(work):
+    # Codex requires CODEX_HOME to exist before the native process starts.
+    home = work / "home"
+    home.mkdir(mode=0o700)
+    for name in ("codex", "config", "cache", "data", "state"):
+        (home / name).mkdir(mode=0o700)
+    (work / "schemas").mkdir(mode=0o700)
+
+
 def probe(codex_bin, timeout, diagnostic=False):
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -256,8 +265,7 @@ def probe(codex_bin, timeout, diagnostic=False):
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
     with tempfile.TemporaryDirectory(prefix="feishu-native-probe-") as root:
         work = Path(root)
-        (work / "home").mkdir(mode=0o700)
-        (work / "schemas").mkdir(mode=0o700)
+        prepare_private_home(work)
         prefix = sandbox_prefix(Path(bwrap).resolve(), codex, work)
         version = subprocess.run(prefix + ["--version"], env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
