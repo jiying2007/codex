@@ -1090,6 +1090,7 @@ class FeishuCodexBotTest(unittest.TestCase):
         self.policy["repositories"]["codex"].update(
             allowed_modes=["explain","review","edit"],edit_strategy="worktree",
             worktree_root=str(worktrees),commit_enabled=True,native_goal_token_budget=2000,
+            native_goal_gateway_evidence_sha256=hashlib.sha256(b"synthetic qualification only").hexdigest(),
             verification_commands=[["git","diff","--check"]])
         cfg=self.agent_config()
         store=feishu_codex_bot.StateStore(cfg.state_db)
