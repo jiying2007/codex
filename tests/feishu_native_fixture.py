@@ -38,6 +38,39 @@ reply(req, {"thread":{"id":tid,"cwd":expected_cwd,"ephemeral":False,
             "sandbox":{"type":"readOnly" if expected_mode=="read-only" else "workspaceWrite","networkAccess":False},
             "approvalPolicy":"on-request","approvalsReviewer":"user"})
 req = read()
+if case in ("goal","goal_budget"):
+    assert req["method"]=="thread/goal/set"
+    assert req["params"]["threadId"]==tid and req["params"]["origin"]=="user"
+    objective=req["params"]["objective"]
+    assert "当前隔离 worktree" in objective and "具体回归目标" in objective
+    assert req["params"]["tokenBudget"]==2000 and req["params"]["status"]=="active"
+    goal={"threadId":tid,"objective":objective,"tokenBudget":2000,"tokensUsed":0,
+          "timeUsedSeconds":0,"status":"active"}
+    reply(req,{"goal":goal})
+    event("thread/goal/updated",threadId=tid,turnId=None,goal=goal)
+    for index,current in enumerate([turn,"018f0000-0000-7000-8000-000000000013"]):
+        event("turn/started",threadId=tid,turn={"id":current,"status":"inProgress","items":[]})
+        goal=dict(goal,tokensUsed=20*(index+1),timeUsedSeconds=index+1)
+        if case=="goal_budget":
+            goal.update(status="budgetLimited",tokensUsed=2000)
+        elif index==1:
+            goal.update(status="complete")
+        event("thread/goal/updated",threadId=tid,turnId=current,goal=goal)
+        event("item/completed",threadId=tid,turnId=current,item={"type":"agentMessage","text":answer,"phase":"final_answer"})
+        event("turn/completed",threadId=tid,turn={"id":current,"status":"completed","items":[],"error":None})
+        if goal["status"]!="active":
+            break
+    req=read()
+    assert req["method"]=="thread/goal/get" and req["params"]=={"threadId":tid}
+    reply(req,{"goal":goal})
+    req=read()
+    assert req["method"]=="thread/read" and req["params"]=={"threadId":tid,"includeTurns":False}
+    reply(req,{"thread":{"id":tid,"status":{"type":"idle"}}})
+    req=read()
+    assert req["method"]=="thread/unsubscribe"
+    reply(req,{"status":"unsubscribed"})
+    assert not sys.stdin.readline()
+    sys.exit(0)
 assert req["method"] == "turn/start" and req["params"]["threadId"] == tid
 prompt = req["params"]["input"][0]["text"]
 assert ("当前隔离 worktree" if expected_mode=="workspace-write" else "只读") in prompt
