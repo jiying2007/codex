@@ -45,6 +45,15 @@ rtk python3 -B ~/codex/scripts/feishu-cutover-preflight.py \
 
 `--expected-sha` 必须使用本次实际准备部署的 GitHub main 完整 SHA，不使用脚本内置旧基线。脚本只观察 systemd、进程参数、Git 状态、私有配置文件权限及路径；不打开 SQLite、不读取任务正文、不启动模型、不修改服务。默认 JSON 只输出密钥字段是否存在，不输出密钥、域名或私有路径；不要使用 `--show-paths` 分享回执。服务停止、无法识别唯一消费者、环境文件与运行参数不一致或工作树不干净时，结果会保留阻塞项，不代表可以迁移。预检还会将 `UMask=0077`、`NoNewPrivileges=yes`、`PrivateTmp=yes` 和 systemd `WorkingDirectory` 与当前 checkout 的一致性列为显式阻塞项；任一不满足都不能进入服务切换。它只观察，不会替你修改 unit 或重启服务。 最新策略预检还会核对 schema_version、仓库 path/allowed_modes、agent intake/agent_allowed_modes、旧环境字段及 edit_strategy。每个仓库 path 必须指向包含 .git 的真实 Git 工作目录。当前实现只支持 edit_strategy=worktree；历史 in_place 配置会被显式阻塞。若允许 edit，必须提供位于源工作区之外的 worktree_root。转换私有 policy 前必须先完成配对备份，不能直接在运行中的服务上改写。
 
+在保持模型入口关闭（`agent_intake_enabled=false`、各仓 `agent_allowed_modes=[]`）且 checkout 为干净精确 SHA 时，可在同一命令附加 `--exercise-native`：
+
+~~~bash
+rtk python3 -B ~/codex/scripts/feishu-cutover-preflight.py \
+  --root ~/codex --expected-sha <GitHub-main-40位SHA> --exercise-native
+~~~
+
+该选项从观察到的服务 PATH（无法确认时明确标记为操作者 PATH）及当前私有配置解析 `FEISHU_CODEX_BIN`、`isolation_bin`，核验可信原生 ELF 身份与 SHA256，在临时 HOME、独立网络命名空间运行完整原生握手、读写沙箱、合成 Turn/恢复/问答/拒绝。若配置的 codex 是 npm/Node 包装器，应由操作者核对实际安装包中的原生 ELF 位置，并在冻结配置变更时显式设置；预检不猜测路径、不修改安装。结果只输出证据摘要，绝不把真实私有 env 传给子进程，不读取业务 DB、不触发真实模型。目标主机 `native_reference.status=PASS` 也不是生产资格、真实网关或服务内实际权限证明；`--exercise-native` 失败返回 3，成功返回 0，仍必须检查其他 `blockers_observed`。保留真实主机回执用于后续冻结和验收。
+
 `check-budget` 在 #91 合并后可在保持 `agent_intake_enabled=false` 时单独验证专用网关元数据和空 session 日志读取；它不证明请求级硬预算或最终结算。两个预检均成功也不替代后续冻结、备份、恢复演练与现场验收。
 
 ## 2. 迁移前冻结与未决任务
