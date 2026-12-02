@@ -193,6 +193,63 @@ def _check_linked_ledgers(bot: pathlib.Path, agent: Optional[pathlib.Path]) -> i
         return count
 
 
+ATTACHMENT_DIRECTORY = "feishu-attachments"
+ARTIFACT_STAGING_DIRECTORY = "feishu-output-staging"
+
+
+def _attachment_inventory(database: pathlib.Path, directory: pathlib.Path, *, immutable=False) -> dict:
+    """Match committed private attachment/artifact bytes to the SQLite snapshot."""
+    from .attachments import FILE_ID, MAX_INPUT, MAX_OUTPUT, SERVICE_QUOTA
+    _private_database(database)
+    uri = database.as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+    expected = {}
+    total = 0
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='engineering_attachments'").fetchone():
+            for identity, state, size, digest, kind in db.execute(
+                    "SELECT attachment_id,state,size,sha256,kind FROM engineering_attachments"):
+                if not isinstance(identity, str) or not FILE_ID.fullmatch(identity):
+                    raise MigrationRejected("invalid attachment identity in ledger")
+                if state == "receiving":
+                    raise MigrationRejected("unfinished attachment reception must be reconciled before backup")
+                if state != "ready":
+                    continue
+                limit = MAX_OUTPUT if kind == "artifact" else MAX_INPUT
+                if (kind not in ("file", "image", "artifact") or type(size) is not int
+                        or not 0 < size <= limit or not isinstance(digest,str)
+                        or not re.fullmatch(r"[a-f0-9]{64}",digest)):
+                    raise MigrationRejected("invalid committed attachment record")
+                total += size
+                if total > SERVICE_QUOTA or len(expected) >= 10000:
+                    raise MigrationRejected("attachment backup exceeds safety bound")
+                expected[identity] = (size,digest)
+    if directory.exists() or directory.is_symlink():
+        _private_directory(directory)
+        observed = set()
+        for item in directory.iterdir():
+            if item.name not in expected:
+                raise MigrationRejected("unreconciled attachment bytes; preserve and investigate before backup")
+            _private_file(item)
+            if item.stat().st_size != expected[item.name][0] or _digest(item) != expected[item.name][1]:
+                raise MigrationRejected("attachment ledger and bytes differ")
+            observed.add(item.name)
+        if observed != set(expected):
+            raise MigrationRejected("committed attachment bytes are missing")
+    elif expected:
+        raise MigrationRejected("committed attachment directory is missing")
+    return expected
+
+
+def _check_no_staged_outputs(database: pathlib.Path) -> None:
+    # A nonempty unpublished stage can represent an unknown external effect.
+    # Do not silently delete it or claim to have captured it in a backup.
+    stage = database.parent / ARTIFACT_STAGING_DIRECTORY
+    if stage.exists() or stage.is_symlink():
+        _private_directory(stage)
+        if any(stage.iterdir()):
+            raise MigrationRejected("unpublished task outputs must be preserved and reconciled before backup")
+
+
 class MigrationPlan:
     """Snapshot Bot and sibling AgentRun state; prove restore in a disposable tree."""
 
@@ -233,6 +290,9 @@ class MigrationPlan:
         _sqlite_check(self.bot_db)
         with contextlib.closing(sqlite3.connect(self.bot_db.as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
             info["unified_state"]=_unified(db)
+        attachments = _attachment_inventory(self.bot_db, self.bot_db.parent / ATTACHMENT_DIRECTORY)
+        _check_no_staged_outputs(self.bot_db)
+        info["attachment_count"] = len(attachments)
         if info["unified_state"]:
             info["retired_ledger_present"]=info["agent_ledger_present"]
             info["agent_ledger_present"]=False
@@ -246,7 +306,9 @@ class MigrationPlan:
         inspection = self.inspect()
         target = pathlib.Path(target_dir)
         if (not target.is_absolute() or target.exists() or target.is_symlink()
-                or self.bot_spool.resolve() in target.resolve().parents):
+                or self.bot_spool.resolve() in target.resolve().parents
+                or any((self.bot_db.parent / name).resolve() in target.resolve().parents
+                       for name in (ATTACHMENT_DIRECTORY, ARTIFACT_STAGING_DIRECTORY))):
             raise MigrationRejected("backup target must be a new absolute directory outside the spool")
         _private_directory(target.parent)
         old_umask = os.umask(0o077)
@@ -261,6 +323,25 @@ class MigrationPlan:
                 _snapshot(self.agent_db, agent_snapshot)
                 files[agent_snapshot.name] = _digest(agent_snapshot)
             link_count = _check_linked_ledgers(target / "bot.sqlite3", agent_snapshot)
+            source_attachments = self.bot_db.parent / ATTACHMENT_DIRECTORY
+            attachments = _attachment_inventory(target / "bot.sqlite3", source_attachments, immutable=True)
+            if len(attachments) != inspection["attachment_count"]:
+                raise MigrationRejected("attachment count changed during backup")
+            if source_attachments.exists() or attachments:
+                (target / ATTACHMENT_DIRECTORY).mkdir(mode=0o700)
+                for identity, (size,digest) in sorted(attachments.items()):
+                    source = source_attachments / identity
+                    destination = target / ATTACHMENT_DIRECTORY / identity
+                    _private_file(source)
+                    with source.open("rb") as src, destination.open("xb") as dst:
+                        shutil.copyfileobj(src,dst,length=65536)
+                    destination.chmod(0o600)
+                    if destination.stat().st_size != size or _digest(destination) != digest:
+                        raise MigrationRejected("attachment copy differs from committed bytes")
+                    files[ATTACHMENT_DIRECTORY+"/"+identity] = digest
+            if _attachment_inventory(self.bot_db, source_attachments) != attachments:
+                raise MigrationRejected("attachment ledger changed during backup")
+            _check_no_staged_outputs(self.bot_db)
             for entry in self.bot_spool.iterdir():
                 _private_file(entry)
                 name = entry.name
@@ -287,6 +368,7 @@ class MigrationPlan:
                 "schema": 1, "created_at": int(time.time()),
                 "source_db_name": self.bot_db.name,
                 "spool_count": inspection["spool_count"], "files": files,
+                "attachment_count": len(attachments),
                 "agent_ledger_present": agent_snapshot is not None,
                 "linked_run_count": link_count,
                 "service_stopped_proven": False, "restore_rehearsed": False,
@@ -303,7 +385,7 @@ class MigrationPlan:
         return {"backup_dir": str(target), "spool_count": inspection["spool_count"],
                 "agent_ledger_present": agent_snapshot is not None, "linked_run_count": link_count,
                 "manifest_sha256": _digest(target / "manifest.json"),
-                "restored": False}
+                "attachment_count": len(attachments), "restored": False}
 
     @staticmethod
     def verify_backup(backup_dir: pathlib.Path) -> dict:
@@ -325,11 +407,15 @@ class MigrationPlan:
         # missing spool entries during a supposedly complete recovery rehearsal.
         spool = path / "spool"
         _private_directory(spool)
+        attachment_dir = path / ATTACHMENT_DIRECTORY
+        attachments = _attachment_inventory(path / "bot.sqlite3", attachment_dir, immutable=True)
+        if type(manifest.get("attachment_count",0)) is not int or manifest.get("attachment_count",0) != len(attachments):
+            raise MigrationRejected("backup attachment count mismatch")
         root_names = {"manifest.json", "bot.sqlite3", "feishu-engineering-agent.sqlite3",
                       "policy.private", "environment.private"}
         observed_files = set()
         for item in path.iterdir():
-            if item == spool:
+            if item in (spool,attachment_dir):
                 continue
             if item.name not in root_names:
                 raise MigrationRejected("unexpected private backup entry")
@@ -352,6 +438,11 @@ class MigrationPlan:
             spool_count += 1
             if spool_count > 10000:
                 raise MigrationRejected("spool over safety bound")
+        for identity, (_,digest) in attachments.items():
+            relative = ATTACHMENT_DIRECTORY+"/"+identity
+            if manifest["files"].get(relative) != digest:
+                raise MigrationRejected("unmanifested or mismatched attachment file")
+            observed_files.add(relative)
         if observed_files != expected_files | {"manifest.json"}:
             raise MigrationRejected("missing backup entries")
         if type(manifest.get("spool_count")) is not int or manifest["spool_count"] != spool_count:
@@ -366,7 +457,7 @@ class MigrationPlan:
                 or manifest.get("linked_run_count", link_count) != link_count):
             raise MigrationRejected("backup ledger manifest mismatch")
         return {"valid": True, "spool_count": manifest["spool_count"],
-                "file_count": len(expected_files),
+                "file_count": len(expected_files), "attachment_count": len(attachments),
                 "agent_ledger_present": agent is not None, "linked_run_count": link_count}
 
     @classmethod
@@ -380,8 +471,11 @@ class MigrationPlan:
             # Recreate the spool even if it is empty and prove the count restored.
             (base / "spool").mkdir(mode=0o700)
             originals = [p for p in backup.iterdir()
-                         if p not in (backup / "manifest.json", backup / "spool")]
+                         if p not in (backup / "manifest.json", backup / "spool",backup / ATTACHMENT_DIRECTORY)]
             originals.extend((backup / "spool").iterdir())
+            if (backup / ATTACHMENT_DIRECTORY).exists():
+                (base / ATTACHMENT_DIRECTORY).mkdir(mode=0o700)
+                originals.extend((backup / ATTACHMENT_DIRECTORY).iterdir())
             if len(originals) != verified["file_count"]:
                 raise MigrationRejected("backup entry count changed before restore")
             restored_spool_count = 0
@@ -401,12 +495,16 @@ class MigrationPlan:
             _sqlite_check(base / "bot.sqlite3", immutable=True)
             if agent is not None:
                 _sqlite_check(agent, immutable=True)
+            restored_attachments = _attachment_inventory(base / "bot.sqlite3",base / ATTACHMENT_DIRECTORY,immutable=True)
+            if len(restored_attachments) != verified["attachment_count"]:
+                raise MigrationRejected("restored attachment count mismatch")
             if _check_linked_ledgers(base / "bot.sqlite3", agent) != verified["linked_run_count"]:
                 raise MigrationRejected("restored ledger linkage differs")
         return {"restore_rehearsed": True,
                 "source_was_not_modified": True, "verified_files": verified["file_count"],
                 "agent_ledger_present": verified["agent_ledger_present"],
-                "linked_run_count": verified["linked_run_count"]}
+                "linked_run_count": verified["linked_run_count"],
+                "attachment_count": verified["attachment_count"]}
 
     def unify(self, backup_dir: pathlib.Path, lock_path: pathlib.Path) -> dict:
         """One-time, quiesced archive migration. No automatic legacy resume.
@@ -485,6 +583,9 @@ class MigrationPlan:
                     backup_spool={p.name:_digest(p) for p in (backup/"spool").iterdir() if p.is_file()}
                     if live_spool!=backup_spool or len(live_spool)!=len(list(self.bot_spool.iterdir())):
                         raise MigrationRejected("live spool differs from paired backup")
+                    if _attachment_inventory(self.bot_db,self.bot_db.parent / ATTACHMENT_DIRECTORY) != _attachment_inventory(backup/"bot.sqlite3",backup/ATTACHMENT_DIRECTORY,immutable=True):
+                        raise MigrationRejected("live attachments differ from paired backup")
+                    _check_no_staged_outputs(self.bot_db)
                     source=None
                     if rehearsed["agent_ledger_present"]:
                         _private_database(self.agent_db)
