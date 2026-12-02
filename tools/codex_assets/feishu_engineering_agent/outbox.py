@@ -52,14 +52,18 @@ def _binding(config,db,task_id,now):
     from ..feishu_codex_bot import engineering_policy_digest
     row=db.execute(
         "SELECT t.id,t.status,t.repository,t.mode,t.sender_open_id,x.policy_sha256,c.tenant,c.chat,c.actor,c.topic,"
-        "e.message_id,o.body_sha256,o.expires_at FROM tasks t "
+        "e.message_id,o.body_sha256,o.expires_at,n.status AS native_status,n.thread_id AS native_thread,"
+        "n.turn_id AS native_turn,x.thread_id FROM tasks t "
         "JOIN engineering_context_tasks x ON x.task_id=t.id "
         "JOIN engineering_contexts c ON c.context_id=x.context_id "
         "JOIN engineering_context_events e ON e.event_key=x.event_key "
-        "JOIN engineering_task_outputs o ON o.task_id=t.id WHERE t.id=?",(task_id,)).fetchone()
+        "JOIN engineering_task_outputs o ON o.task_id=t.id "
+        "JOIN engineering_native_turns n ON n.task_id=t.id WHERE t.id=?",(task_id,)).fetchone()
     if (row is None or row["status"]!="completed" or row["sender_open_id"]!="agent:"+str(os.getuid())
             or row["chat"]!=config.target_chat_id or row["expires_at"]<=now
             or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,128}",row["message_id"])
+            or row["native_status"]!="completed" or not row["native_turn"]
+            or not row["thread_id"] or row["thread_id"]!=row["native_thread"]
             or not config.engineering_enabled):
         return None
     repo=config.repositories.get(row["repository"])
@@ -72,7 +76,7 @@ def _binding(config,db,task_id,now):
                   (row["tenant"],row["chat"],row["message_id"])).fetchone():
         return None
     identity={name:row[name] for name in ("id","repository","mode","policy_sha256","tenant","chat",
-                                          "actor","topic","message_id","body_sha256")}
+                                          "actor","topic","message_id","body_sha256","native_thread","native_turn")}
     identity["app_id"]=config.app_id
     return row,_digest(json.dumps(identity,ensure_ascii=False,sort_keys=True,separators=(",",":")))
 
