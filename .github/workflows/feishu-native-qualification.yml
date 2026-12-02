@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - scripts/feishu-native-probe.py
+      - scripts/feishu-native-model-fixture.py
       - tests/test_feishu_native_probe.py
       - tests/test_feishu_native_rpc.py
       - tests/test_feishu_native_session.py
@@ -44,12 +45,12 @@ jobs:
           printf '%s  %s\n' 9af4d751fce183faedea629437d5252dbf458eeb04130cf4f97be844621ea985 "$archive" | sha256sum -c -
           tar -xOzf "$archive" codex-x86_64-unknown-linux-musl > "$dir/codex"
           chmod 0700 "$dir/codex"
-      - name: Observe real native protocol and command sandbox without credentials or network
+      - name: Observe real native protocol, sandbox and scripted loopback turns
         shell: bash
         run: |
           set -euo pipefail
           echo "source_checkout=$(git rev-parse HEAD)"
           env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/bin/python3 -B scripts/feishu-native-probe.py \
-            --codex-bin "$RUNNER_TEMP/feishu-native-reference/codex" --timeout 45 --diagnostic --exercise-thread --exercise-sandbox
+            --codex-bin "$RUNNER_TEMP/feishu-native-reference/codex" --timeout 45 --diagnostic --exercise-thread --exercise-sandbox --exercise-turn-fixture
           echo "production_qualified=false; actual_feishu=false; actual_gateway=false"
