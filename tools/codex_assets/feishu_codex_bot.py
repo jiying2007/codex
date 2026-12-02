@@ -730,7 +730,7 @@ def build_codex_prompt(
     }[mode]
     if mode != "edit":
         access_instruction = (
-            "仅在当前工作目录内进行只读分析。\n"
+            "仅在当前工作目录和显式绑定的只读附件目录内进行分析。\n"
             "禁止提交、推送、创建 PR、修改文件或执行外部写操作。"
         )
     elif edit_strategy == "worktree":
@@ -1272,6 +1272,7 @@ def _git_metadata(workdir: pathlib.Path) -> Optional[pathlib.Path]:
 def sandbox_command(
     config: BotConfig, working_directory: pathlib.Path, arguments: Sequence[str],
     *, dedicated: bool = False, writable_workdir: bool = True, verification: bool = False,
+    attachment_mounts: Sequence[Tuple[pathlib.Path, str]] = (),
 ) -> List[str]:
     """Positive filesystem allowlist; never mount the host root or user HOME."""
     if not dedicated and not verification:
@@ -1301,7 +1302,12 @@ def sandbox_command(
     # Toolchain mounts are trusted, explicit inputs. They must not encompass
     # the user's home, repositories, worktrees or private state.
     home = pathlib.Path.home().resolve()
-    protected = list(config.deny_read_paths)
+    attachment_root = config.state_db.parent / "feishu-attachments"
+    if (config.agent_codex_home is not None and _overlaps(attachment_root, config.agent_codex_home)
+            or any(repo.worktree_root is not None and _overlaps(attachment_root, repo.worktree_root)
+                   for repo in config.repositories.values())):
+        raise FeishuCodexError("私有附件目录不能与可写工作区或原生运行目录重叠")
+    protected = list(config.deny_read_paths) + [attachment_root]
     if config.agent_codex_home is not None:
         protected.append(config.agent_codex_home)
     for repo in config.repositories.values():
@@ -1335,6 +1341,10 @@ def sandbox_command(
         if metadata != working_directory / ".git":
             command.extend(["--ro-bind",str(metadata),str(metadata)])
     deny_paths = list(config.deny_read_paths)
+    # Even if the administrator placed the DB below a read-only repository,
+    # hide the entire attachment store; only exact per-task files are bound.
+    if attachment_root.exists() and attachment_root not in deny_paths:
+        deny_paths.append(attachment_root)
     deny_files = []
     if dedicated or verification:
         if dedicated and config.agent_codex_home is None:
@@ -1380,6 +1390,24 @@ def sandbox_command(
         # The controller commits after verification. Generated code must not
         # repoint a worktree's gitdir file at a different repository meanwhile.
         command.extend(["--ro-bind", str(git_entry), str(git_entry)])
+    if attachment_mounts:
+        if verification or not dedicated or len(attachment_mounts) > 20:
+            raise FeishuCodexError("附件挂载只能用于已授权研发任务")
+        root = config.state_db.parent / "feishu-attachments"
+        command.extend(["--dir", "/tmp/feishu-inputs"])
+        targets = set()
+        for source, target in attachment_mounts:
+            if (not isinstance(source, pathlib.Path) or not isinstance(target, str)
+                    or not re.fullmatch(r"/tmp/feishu-inputs/[a-f0-9]{32}", target)
+                    or source != root / target.rsplit("/", 1)[1]
+                    or source.resolve() != source or target in targets):
+                raise FeishuCodexError("附件挂载路径身份不安全")
+            info = source.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise FeishuCodexError("附件挂载不是私有普通文件")
+            targets.add(target)
+            command.extend(["--ro-bind", str(source), target])
     command.extend(["--chdir", str(working_directory), "--", *arguments])
     return command
 
@@ -1636,9 +1664,11 @@ class CodexRunner:
         return completed.stdout.strip()
 
     def _isolated_command(self, working_directory: pathlib.Path, codex_arguments: Sequence[str],
-                          *, dedicated: bool = False, writable_workdir: bool = True) -> List[str]:
+                          *, dedicated: bool = False, writable_workdir: bool = True,
+                          attachment_mounts: Sequence[Tuple[pathlib.Path, str]] = ()) -> List[str]:
         return sandbox_command(self.config, working_directory, [self.config.codex_bin, *codex_arguments],
-                               dedicated=dedicated, writable_workdir=writable_workdir)
+                               dedicated=dedicated, writable_workdir=writable_workdir,
+                               attachment_mounts=attachment_mounts)
 
     def _execution_environment(self, job: BotJob) -> Dict[str, str]:
         if not job.sender_open_id.startswith("agent:"):
@@ -1734,6 +1764,13 @@ class CodexRunner:
             raise FeishuCodexError("Agent 运行模式未获仓库授权")
         if job.mode == "edit" and (repository.edit_strategy != "worktree" or not repository.commit_enabled):
             raise FeishuCodexError("Agent 修改必须使用可提交的 worktree 隔离")
+        state = StateStore(self.config.state_db)
+        from .feishu_engineering_agent.attachments import AttachmentStore, AttachmentError
+        try:
+            mounts = AttachmentStore(state).task_mounts(job.task_id, job.repository)
+        except (AttachmentError, OSError, sqlite3.Error):
+            raise FeishuCodexError("已绑定附件失效或完整性不符；未启动模型，请重新提交。") from None
+        attachment_options = {"attachment_mounts": mounts} if mounts else {}
         working_directory = repository.path
         branch_name = ""
         before_snapshot = ""
@@ -1781,9 +1818,8 @@ class CodexRunner:
             codex_arguments.extend(["resume", resume_target.thread_id])
         codex_arguments.append(prompt)
         command = self._isolated_command(working_directory,codex_arguments,
-            dedicated=dedicated,writable_workdir=(not dedicated or job.mode=="edit"))
+            dedicated=dedicated,writable_workdir=(not dedicated or job.mode=="edit"), **attachment_options)
         environment = self._execution_environment(job)
-        state = StateStore(self.config.state_db)
         if state.cancel_requested(job.task_id):
             raise TaskCanceled("任务在模型启动前已取消")
         if dedicated:
@@ -1793,7 +1829,7 @@ class CodexRunner:
             provider_end = 1 + len(overrides)
             codex_arguments[provider_end:provider_end] = provider_session_overrides(before["session_id"])
             command = self._isolated_command(working_directory, codex_arguments,
-                dedicated=dedicated, writable_workdir=(job.mode == "edit"))
+                dedicated=dedicated, writable_workdir=(job.mode == "edit"), **attachment_options)
         if state.cancel_requested(job.task_id):
             raise TaskCanceled("任务在模型启动前已取消")
         try:
@@ -1989,6 +2025,28 @@ class FeishuTransport:
             # Normalize the boundary without leaking exception payloads or retrying.
             raise FeishuCodexError(f"飞书消息发送结果未知: {type(exc).__name__}") from None
 
+    def open_resource(self, message_id, attachment):
+        from .feishu_engineering_agent.attachments import open_message_resource
+        return open_message_resource(self.config, message_id, attachment)
+
+    def send_file(self, chat_id, name, stream, reply_to_message_id):
+        # The controller passes an already verified private file descriptor;
+        # the model never receives the Feishu credentials or an upload tool.
+        try:
+            from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
+            request = CreateFileRequest.builder().request_body(
+                CreateFileRequestBody.builder().file_type("stream").file_name(name)
+                .file(stream).build()).build()
+            response = self.client.im.v1.file.create(request)
+            key = getattr(getattr(response, "data", None), "file_key", None)
+            if not response.success() or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", key):
+                raise FeishuCodexError("飞书文件上传未取得可信回执")
+            self._send_message(chat_id, "file", {"file_key": key}, reply_to_message_id)
+        except FeishuCodexError:
+            raise
+        except Exception:
+            raise FeishuCodexError("飞书文件发送结果未知；未自动重试") from None
+
     def _document_get(self, path: str, queries: Mapping[str, str]) -> Dict[str, Any]:
         request = (
             self.lark.BaseRequest.builder().http_method(self.lark.HttpMethod.GET)
@@ -2076,9 +2134,13 @@ class FeishuCodexBot:
         self._control_slots = threading.BoundedSemaphore(config.worker_count)
         self._link_service = None
         self._engineering_executor = None
+        self._attachments = None
+        self._attachment_slots = threading.BoundedSemaphore(1)
         if config.engineering_enabled:
             from .feishu_engineering_agent.service import LinkContextService
             self._link_service = LinkContextService(store)
+            from .feishu_engineering_agent.attachments import AttachmentStore
+            self._attachments = AttachmentStore(store)
             from .feishu_engineering_agent.executor import EngineeringExecutor
             self._engineering_executor = EngineeringExecutor(config,store,self.spool,transport,runner)
 
@@ -2220,7 +2282,9 @@ class FeishuCodexBot:
                         db.execute("DELETE FROM engineering_task_outputs WHERE expires_at<=?", (now,))
                         if self._link_service is not None:
                             db.execute("DELETE FROM engineering_context_note_inputs WHERE expires_at<=?", (now,))
-                except (OSError, sqlite3.Error):
+                    if self._attachments is not None:
+                        self._attachments.cleanup()
+                except (OSError, sqlite3.Error, ValueError):
                     print("[WARN] private_input_expiry_failed", flush=True)
 
     def _send_safe(self, chat_id: str, text: str, message_id: str = "") -> None:
@@ -2326,6 +2390,75 @@ class FeishuCodexBot:
             reply = "研发链接处理异常；未启动 Codex。"
         self._send_link_reply(inbound, reply)
 
+    def _attachment_action(self, inbound, topic, allowed, direct, attachment, reservation):
+        from .feishu_engineering_agent.attachments import AttachmentError
+        try:
+            if attachment is not None:
+                identity, status = self._attachments.receive(
+                    inbound, topic, allowed, direct, attachment, self.transport.open_resource,
+                    reservation=reservation)
+                if status == "ready":
+                    reply = ("附件已接收并校验，ID=" + identity +
+                             "。请在本话题选择仓库（若未选择）并发送明确研发要求；附件本身不启动模型。")
+                else:
+                    reply = "附件状态：" + status + "；未重复下载。失败或过期请重新发送新消息。"
+            elif inbound.text.strip() == "/files":
+                rows = self._attachments.list_files(inbound, topic, allowed)
+                reply = ("本话题附件：\n" + "\n".join(
+                    row["attachment_id"] + " " + row["state"] + " " +
+                    str(row["size"]) + "B " + row["name"] for row in rows)
+                    if rows else "本话题暂无授权附件。")
+            else:
+                if not direct:
+                    raise AttachmentError("文件重取仅允许授权单聊；不会在群聊扩大文件可见范围。")
+                match = re.fullmatch(r"/file ([a-f0-9]{32})", inbound.text.strip())
+                if match is None:
+                    raise AttachmentError("invalid_file_command")
+                status = self._attachments.send(inbound, topic, allowed, match.group(1),
+                    lambda name, stream: self.transport.send_file(
+                        inbound.chat, name, stream, inbound.event_id))
+                reply = ("文件消息发送成功。" if status == "sent" else
+                         "文件发送状态待核对；本条命令不会自动重传。")
+        except AttachmentError as exc:
+            # Only the bounded local error codes/messages reach Feishu.
+            reply = str(exc)
+        except Exception:
+            reply = "附件或文件发送结果未核实；未启动或重放模型。"
+        finally:
+            try:
+                self._send_chunks(inbound.chat, reply, inbound.event_id)
+            except Exception:
+                print("[WARN] attachment_reply_delivery_unknown", flush=True)
+            finally:
+                self._attachment_slots.release()
+
+    def _schedule_attachment(self, inbound, topic, allowed, direct, attachment=None):
+        if self._attachments is None:
+            self._send_safe(inbound.chat, "研发附件入口未启用。", inbound.event_id)
+            return
+        if not self.manual_limiter.allow(inbound.actor):
+            self._send_safe(inbound.chat, "附件操作过于频繁；未接收或发送。", inbound.event_id)
+            return
+        if not self._attachment_slots.acquire(blocking=False):
+            self._send_safe(inbound.chat, "附件通道繁忙；请稍后发送新消息。未启动模型。", inbound.event_id)
+            return
+        reservation = None
+        try:
+            # Persist reservation before returning the SDK callback so a
+            # following explicit task cannot race ahead of file receipt.
+            if attachment is not None:
+                reservation = self._attachments.reserve(inbound, topic, allowed, direct, attachment)
+            threading.Thread(target=self._attachment_action,
+                args=(inbound, topic, allowed, direct, attachment, reservation),
+                name="feishu-attachment-io", daemon=True).start()
+        except Exception:
+            try:
+                if reservation is not None and reservation[2]:
+                    self._attachments.abandon_reservation(reservation[0])
+            finally:
+                self._attachment_slots.release()
+            self._send_safe(inbound.chat, "附件通道启动或范围核验失败；未启动模型。", inbound.event_id)
+
     def on_message(self, data: Any) -> None:
         """One authenticated Feishu ingress; no global command fallback."""
         from .feishu_engineering_agent.models import InboundEvent, IntakeRejected
@@ -2334,7 +2467,8 @@ class FeishuCodexBot:
         event = getattr(data, "event", None)
         message = getattr(event, "message", None)
         chat = str(getattr(message, "chat_id", "") or "")
-        if chat != self.config.target_chat_id or getattr(message, "message_type", "") != "text":
+        kind = getattr(message, "message_type", "")
+        if chat != self.config.target_chat_id or kind not in ("text", "file", "image"):
             return
         actor = str(getattr(getattr(getattr(event, "sender", None), "sender_id", None), "open_id", "") or "")
         allowed = frozenset(alias for alias, repo in self.config.repositories.items()
@@ -2343,8 +2477,9 @@ class FeishuCodexBot:
             return
         mid = str(getattr(message, "message_id", "") or "")
         try:
+            content = str(getattr(message, "content", "") or "")
             keys = [str(getattr(item, "key", "") or "") for item in (getattr(message, "mentions", None) or [])]
-            body = extract_text(str(getattr(message, "content", "") or ""), keys)
+            body = extract_text(content, keys) if kind == "text" else "附件"
             tenant = str(getattr(getattr(data, "header", None), "tenant_key", "") or "")
             inbound = InboundEvent("feishu_message", tenant, chat, actor, mid, body)
             topic = topic_key(mid, str(getattr(message, "root_id", "") or ""),
@@ -2352,9 +2487,21 @@ class FeishuCodexBot:
                               str(getattr(message, "parent_id", "") or ""))
         except (FeishuCodexError, ValueError, IntakeRejected):
             return
+        direct = getattr(message, "chat_type", "") == "p2p"
+        if kind != "text":
+            from .feishu_engineering_agent.attachments import parse_attachment, AttachmentError
+            try:
+                attachment = parse_attachment(kind, content)
+            except AttachmentError:
+                self._send_safe(chat, "附件格式不支持或身份无效；未启动模型。", mid)
+                return
+            self._schedule_attachment(inbound, topic, allowed, direct, attachment)
+            return
+        if body.strip() == "/files" or body.strip().startswith("/file "):
+            self._schedule_attachment(inbound, topic, allowed, direct)
+            return
         urls = candidate_urls(body)
         explicit = bool(re.match(r"\A(?:repo=|mode=)", body))
-        direct = getattr(message, "chat_type", "") == "p2p"
         try:
             linked = self._link_service is not None and self._link_service.exists(inbound, topic)
         except (sqlite3.DatabaseError, OSError):
@@ -2383,6 +2530,7 @@ class FeishuCodexBot:
             "无工单也可给出普通任务目标与验收范围。\n"
             "/repo <别名> 选择话题仓库；各仓保持独立会话与工作区\n"
             "/status 查看话题任务；/result 重取本话题结果；/cancel 精确取消当前仓库任务\n"
+            "发送日志、文件或图片后，在同一话题下达研发要求；/files 查看附件，/file <ID> 在单聊重取附件。\n"
             "检查交付 / 检查联合交付：只读核对精确提交、PR 和必需 CI\n"
             "/publish <40位提交SHA>：按仓库发布授权条件创建远端分支和草稿 PR\n"
             "交付反馈：生成可复制文本，不自动回写或关闭原工单\n"
@@ -2487,6 +2635,8 @@ class FeishuCodexBot:
 
     def start(self) -> None:
         self.recover_pending()
+        if self._attachments is not None:
+            self._attachments.cleanup(startup=True)
         for index in range(self.config.worker_count):
             threading.Thread(target=self.worker, name=f"feishu-codex-worker-{index + 1}", daemon=True).start()
         threading.Thread(target=self._poll_pending, name="feishu-codex-pending", daemon=True).start()
