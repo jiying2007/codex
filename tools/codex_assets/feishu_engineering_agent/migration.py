@@ -256,6 +256,197 @@ def _check_no_staged_outputs(database: pathlib.Path) -> None:
             raise MigrationRejected("unpublished task outputs must be preserved and reconciled before backup")
 
 
+NATIVE_DIRECTORY = "native-codex-home"
+MAX_NATIVE_FILES = 100000
+MAX_NATIVE_BYTES = 20 * 1024 * 1024 * 1024
+_NATIVE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+
+
+def _native_bindings(database, *, immutable=False):
+    """Only completed native receipts imply mandatory restorable history."""
+    _private_database(database)
+    uri=database.as_uri()+"?mode=ro"+("&immutable=1" if immutable else "")
+    required={}
+    homes=set()
+    with contextlib.closing(sqlite3.connect(uri,uri=True,timeout=5)) as db:
+        exists=lambda name: db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone()
+        if exists("engineering_context_tasks"):
+            for tid,cwd,home in db.execute("SELECT thread_id,cwd,codex_home FROM engineering_context_tasks WHERE thread_id!=''"):
+                if (not isinstance(tid,str) or not _NATIVE_UUID.fullmatch(tid)
+                        or not isinstance(cwd,str) or not pathlib.Path(cwd).is_absolute()
+                        or not isinstance(home,str) or not pathlib.Path(home).is_absolute()):
+                    raise MigrationRejected("invalid recorded native continuation binding")
+                if tid in required and required[tid]!=cwd:
+                    raise MigrationRejected("native continuation workspace changed")
+                required[tid]=cwd
+                homes.add(home)
+        if exists("engineering_native_turns"):
+            for tid in db.execute("SELECT DISTINCT thread_id FROM engineering_native_turns WHERE status='completed'"):
+                identity=tid[0]
+                if not isinstance(identity,str) or not _NATIVE_UUID.fullmatch(identity):
+                    raise MigrationRejected("invalid completed native thread receipt")
+                required.setdefault(identity,None)
+    if len(homes)>1 or len(required)>MAX_NATIVE_FILES:
+        raise MigrationRejected("multiple native homes or too many native continuation bindings")
+    return required,homes
+
+
+def _native_entry(path, root, device):
+    info=path.lstat()
+    if (info.st_uid!=os.getuid() or info.st_dev!=device
+            or info.st_mode&0o022 or stat.S_ISLNK(info.st_mode)):
+        raise MigrationRejected("unsafe native home entry")
+    if path.name in ("auth.json",".git-credentials",".netrc",".ssh",".gnupg","id_rsa","id_ed25519"):
+        raise MigrationRejected("personal credential entry in dedicated native home")
+    relative=path.relative_to(root).as_posix()
+    if len(relative)>512 or any(ord(ch)<32 or ord(ch)==127 for ch in relative):
+        raise MigrationRejected("invalid native home entry name")
+    return info,relative
+
+
+def _native_file_receipt(path, info):
+    fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        before=os.fstat(stream.fileno())
+        identity=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_mode)
+        if (identity(before)!=identity(info) or not stat.S_ISREG(before.st_mode)
+                or before.st_nlink!=1):
+            raise MigrationRejected("native history file identity changed")
+        digest=hashlib.sha256()
+        total=0
+        while True:
+            block=stream.read(1024*1024)
+            if not block:
+                break
+            total+=len(block)
+            if total>before.st_size:
+                raise MigrationRejected("native history changed while reading")
+            digest.update(block)
+        if total!=before.st_size or identity(os.fstat(stream.fileno()))!=identity(before):
+            raise MigrationRejected("native history changed while reading")
+    return {"size":total,"sha256":digest.hexdigest(),"mode":0o700 if info.st_mode&0o100 else 0o600}
+
+
+def _native_inventory(root,required):
+    """Inventory the entire dedicated home, including native SQLite WAL bytes.
+
+    Freeze all writers first. Never walk symlinks, mount boundaries or special
+    files. Normalize owner-only backup permissions, preserving executability.
+    """
+    if root is None:
+        if required:
+            raise MigrationRejected("native history required by existing thread bindings")
+        return {},[],0
+    _private_directory(root)
+    device=root.lstat().st_dev
+    files={}
+    directories=[]
+    seen={}
+    total=0
+    for current,dirs,names in os.walk(root,topdown=True,followlinks=False):
+        parent=pathlib.Path(current)
+        for name in sorted(dirs):
+            path=parent/name
+            info,relative=_native_entry(path,root,device)
+            if not stat.S_ISDIR(info.st_mode):
+                raise MigrationRejected("native directory replaced")
+            directories.append(relative)
+        for name in sorted(names):
+            path=parent/name
+            info,relative=_native_entry(path,root,device)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>MAX_NATIVE_BYTES-total:
+                raise MigrationRejected("native home file is unsafe or exceeds backup bound")
+            files[relative]=_native_file_receipt(path,info)
+            total+=info.st_size
+            if len(files)+len(directories)>MAX_NATIVE_FILES:
+                raise MigrationRejected("native home exceeds entry bound")
+            # Native Codex stores rollout JSONL in sessions or archived_sessions.
+            # A matching filename alone is insufficient: verify session_meta ID.
+            if (relative.split("/",1)[0] in ("sessions","archived_sessions")
+                    and name.startswith("rollout-") and name.endswith(".jsonl")):
+                tid=name[-42:-6]
+                if tid not in required:
+                    continue
+                with path.open("rb") as stream:
+                    raw=stream.readline(1024*1024+1)
+                if len(raw)>1024*1024:
+                    raise MigrationRejected("native rollout header exceeds bound")
+                try:
+                    header=json.loads(raw)
+                    payload=header.get("payload")
+                    valid=(header.get("type")=="session_meta" and isinstance(payload,dict)
+                           and payload.get("id")==tid and
+                           (required[tid] is None or payload.get("cwd")==required[tid]))
+                except (ValueError,TypeError,AttributeError,RecursionError):
+                    valid=False
+                if not valid or tid in seen:
+                    raise MigrationRejected("native rollout identity or workspace mismatch")
+                seen[tid]=relative
+    if len(files)+len(directories)>MAX_NATIVE_FILES:
+        raise MigrationRejected("native home exceeds entry bound")
+    if set(seen)!=set(required):
+        raise MigrationRejected("recorded native thread rollout is missing")
+    return files,sorted(directories),len(seen)
+
+
+def _native_home_from_policy(policy_path,env_path,homes,protected):
+    """Resolve only the explicitly configured service home, never user HOME."""
+    from ..feishu_codex_bot import FeishuCodexError,load_env_file
+    values=[]
+    policy={}
+    try:
+        if policy_path is not None:
+            _private_file(policy_path)
+            policy=json.loads(policy_path.read_text(encoding="utf-8"))
+            if not isinstance(policy,dict):
+                raise ValueError()
+            values.append(policy.get("agent_codex_home",""))
+        if env_path is not None:
+            _private_file(env_path)
+            values.append(load_env_file(env_path).get("FEISHU_AGENT_CODEX_HOME",""))
+        values.append(os.environ.get("FEISHU_AGENT_CODEX_HOME",""))
+    except (ValueError,OSError,FeishuCodexError):
+        raise MigrationRejected("native home configuration cannot be verified") from None
+    paths=set()
+    for value in values:
+        if value:
+            if not isinstance(value,str):
+                raise MigrationRejected("native home must be an explicit absolute path")
+            path=pathlib.Path(value)
+            if not path.is_absolute() or path.resolve()!=path:
+                raise MigrationRejected("native home must be absolute and nonsymlink")
+            paths.add(path)
+    if len(paths)>1 or (homes and (not paths or str(next(iter(paths))) not in homes)):
+        raise MigrationRejected("configured native home differs from recorded binding")
+    if not paths:
+        return None
+    root=next(iter(paths))
+    personal=pathlib.Path(os.environ.get("CODEX_HOME",str(pathlib.Path.home()/".codex"))).expanduser().resolve()
+    forbidden=[pathlib.Path.home().resolve(),personal,*protected]
+    # A dedicated subdirectory under user HOME is fine; the entire HOME is not.
+    for candidate in forbidden:
+        if candidate==pathlib.Path.home().resolve():
+            if root==candidate or root in candidate.parents:
+                raise MigrationRejected("native backup cannot include the personal home")
+        elif root==candidate or root in candidate.parents or candidate in root.parents:
+            raise MigrationRejected("native home overlaps private or repository state")
+    repos=policy.get("repositories",{})
+    if isinstance(repos,dict):
+        for item in repos.values():
+            if isinstance(item,dict):
+                for key in ("path","worktree_root"):
+                    value=item.get(key)
+                    if isinstance(value,str) and value:
+                        candidate=pathlib.Path(value).expanduser()
+                        if not candidate.is_absolute():
+                            candidate=policy_path.parent/candidate
+                        candidate=candidate.resolve()
+                        if root==candidate or root in candidate.parents or candidate in root.parents:
+                            raise MigrationRejected("native home overlaps repository or worktree")
+    _private_directory(root)
+    return root
+
+
 class MigrationPlan:
     """Snapshot Bot and sibling AgentRun state; prove restore in a disposable tree."""
 
@@ -274,6 +465,12 @@ class MigrationPlan:
                 _validate_path_parents(path)
         if self.bot_db.name == "feishu-engineering-agent.sqlite3":
             raise MigrationRejected("backup source must be the original Bot DB")
+
+    def _native_home(self,homes):
+        protected=[self.bot_db,self.bot_spool,self.agent_db,
+                   self.bot_db.parent/ATTACHMENT_DIRECTORY,self.bot_db.parent/ARTIFACT_STAGING_DIRECTORY]
+        protected.extend(p for p in (self.private_policy,self.private_env) if p is not None)
+        return _native_home_from_policy(self.private_policy,self.private_env,homes,protected)
 
     def inspect(self) -> dict:
         _private_file(self.bot_db)
@@ -299,6 +496,10 @@ class MigrationPlan:
         attachments = _attachment_inventory(self.bot_db, self.bot_db.parent / ATTACHMENT_DIRECTORY)
         _check_no_staged_outputs(self.bot_db)
         info["attachment_count"] = len(attachments)
+        required,homes=_native_bindings(self.bot_db)
+        home=self._native_home(homes)
+        native,dirs,threads=_native_inventory(home,required)
+        info.update(native_home_present=home is not None,native_file_count=len(native),native_thread_count=threads)
         if info["unified_state"]:
             info["retired_ledger_present"]=info["agent_ledger_present"]
             info["agent_ledger_present"]=False
@@ -316,6 +517,14 @@ class MigrationPlan:
                 or any((self.bot_db.parent / name).resolve() in target.resolve().parents
                        for name in (ATTACHMENT_DIRECTORY, ARTIFACT_STAGING_DIRECTORY))):
             raise MigrationRejected("backup target must be a new absolute directory outside the spool")
+        required,homes=_native_bindings(self.bot_db)
+        native_home=self._native_home(homes)
+        if native_home is not None and (target==native_home or native_home in target.parents):
+            raise MigrationRejected("backup target cannot be inside native home")
+        native_files,native_dirs,native_threads=_native_inventory(native_home,required)
+        if (len(native_files)!=inspection["native_file_count"]
+                or native_threads!=inspection["native_thread_count"]):
+            raise MigrationRejected("native home changed after inspection")
         _private_directory(target.parent)
         old_umask = os.umask(0o077)
         try:
@@ -370,11 +579,39 @@ class MigrationPlan:
                 files[name] = _digest(destination)
             if sum(name.startswith("spool/") for name in files) != inspection["spool_count"]:
                 raise MigrationRejected("spool entry count changed during backup")
+            snapshot_required,snapshot_homes=_native_bindings(target/"bot.sqlite3",immutable=True)
+            if (snapshot_required,snapshot_homes)!=(required,homes):
+                raise MigrationRejected("native bindings changed during backup")
+            if native_home is not None:
+                destination=target/NATIVE_DIRECTORY
+                destination.mkdir(mode=0o700)
+                for relative in native_dirs:
+                    (destination/relative).mkdir(mode=0o700,parents=True,exist_ok=True)
+                for relative,receipt in sorted(native_files.items()):
+                    source=native_home/relative
+                    dest=destination/relative
+                    # Exact identity and before/after inventories are checked
+                    # under the operator's external all-writers freeze.
+                    info,_=_native_entry(source,native_home,native_home.lstat().st_dev)
+                    if _native_file_receipt(source,info)!=receipt:
+                        raise MigrationRejected("native source changed before copy")
+                    fd=os.open(str(source),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+                    with os.fdopen(fd,"rb") as src,dest.open("xb") as dst:
+                        shutil.copyfileobj(src,dst,length=65536)
+                    dest.chmod(receipt["mode"])
+                    if _native_file_receipt(dest,dest.lstat())!=receipt:
+                        raise MigrationRejected("native home copy differs from recorded bytes")
+                    files[NATIVE_DIRECTORY+"/"+relative]=receipt["sha256"]
+                if (_native_inventory(native_home,required)!=(native_files,native_dirs,native_threads)
+                        or _native_bindings(self.bot_db)!=(required,homes)):
+                    raise MigrationRejected("native history or bindings changed during backup")
             manifest = {
                 "schema": 1, "created_at": int(time.time()),
                 "source_db_name": self.bot_db.name,
                 "spool_count": inspection["spool_count"], "files": files,
                 "attachment_count": len(attachments),
+                "native_home_present":native_home is not None,"native_files":native_files,
+                "native_directories":native_dirs,"native_thread_count":native_threads,
                 "agent_ledger_present": agent_snapshot is not None,
                 "linked_run_count": link_count,
                 "service_stopped_proven": False, "restore_rehearsed": False,
@@ -391,7 +628,8 @@ class MigrationPlan:
         return {"backup_dir": str(target), "spool_count": inspection["spool_count"],
                 "agent_ledger_present": agent_snapshot is not None, "linked_run_count": link_count,
                 "manifest_sha256": _digest(target / "manifest.json"),
-                "attachment_count": len(attachments), "restored": False}
+                "attachment_count": len(attachments), "native_file_count":len(native_files),
+                "native_thread_count":native_threads,"native_home_present":native_home is not None,"restored": False}
 
     @staticmethod
     def verify_backup(backup_dir: pathlib.Path) -> dict:
@@ -417,11 +655,20 @@ class MigrationPlan:
         attachments = _attachment_inventory(path / "bot.sqlite3", attachment_dir, immutable=True)
         if type(manifest.get("attachment_count",0)) is not int or manifest.get("attachment_count",0) != len(attachments):
             raise MigrationRejected("backup attachment count mismatch")
+        native_dir=path/NATIVE_DIRECTORY
+        required,_=_native_bindings(path/"bot.sqlite3",immutable=True)
+        native_present=manifest.get("native_home_present",False)
+        if type(native_present) is not bool or native_present!=(native_dir.exists() or native_dir.is_symlink()):
+            raise MigrationRejected("native home backup presence mismatch")
+        native,dirs,threads=_native_inventory(native_dir if native_present else None,required)
+        if (manifest.get("native_files",{})!=native or manifest.get("native_directories",[])!=dirs
+                or manifest.get("native_thread_count",0)!=threads):
+            raise MigrationRejected("native home manifest mismatch")
         root_names = {"manifest.json", "bot.sqlite3", "feishu-engineering-agent.sqlite3",
                       "policy.private", "environment.private"}
         observed_files = set()
         for item in path.iterdir():
-            if item in (spool,attachment_dir):
+            if item in (spool,attachment_dir,native_dir):
                 continue
             if item.name not in root_names:
                 raise MigrationRejected("unexpected private backup entry")
@@ -449,6 +696,11 @@ class MigrationPlan:
             if manifest["files"].get(relative) != digest:
                 raise MigrationRejected("unmanifested or mismatched attachment file")
             observed_files.add(relative)
+        for relative,receipt in native.items():
+            key=NATIVE_DIRECTORY+"/"+relative
+            if manifest["files"].get(key)!=receipt["sha256"]:
+                raise MigrationRejected("native backup file manifest mismatch")
+            observed_files.add(key)
         if observed_files != expected_files | {"manifest.json"}:
             raise MigrationRejected("missing backup entries")
         if type(manifest.get("spool_count")) is not int or manifest["spool_count"] != spool_count:
@@ -464,6 +716,8 @@ class MigrationPlan:
             raise MigrationRejected("backup ledger manifest mismatch")
         return {"valid": True, "spool_count": manifest["spool_count"],
                 "file_count": len(expected_files), "attachment_count": len(attachments),
+                "native_home_present":native_present,"native_file_count":len(native),
+                "native_thread_count":threads,
                 "agent_ledger_present": agent is not None, "linked_run_count": link_count}
 
     @classmethod
@@ -477,11 +731,18 @@ class MigrationPlan:
             # Recreate the spool even if it is empty and prove the count restored.
             (base / "spool").mkdir(mode=0o700)
             originals = [p for p in backup.iterdir()
-                         if p not in (backup / "manifest.json", backup / "spool",backup / ATTACHMENT_DIRECTORY)]
+                         if p not in (backup / "manifest.json", backup / "spool",backup / ATTACHMENT_DIRECTORY,backup/NATIVE_DIRECTORY)]
             originals.extend((backup / "spool").iterdir())
             if (backup / ATTACHMENT_DIRECTORY).exists():
                 (base / ATTACHMENT_DIRECTORY).mkdir(mode=0o700)
                 originals.extend((backup / ATTACHMENT_DIRECTORY).iterdir())
+            required,_=_native_bindings(backup/"bot.sqlite3",immutable=True)
+            native,dirs,threads=_native_inventory(backup/NATIVE_DIRECTORY if verified["native_home_present"] else None,required)
+            if verified["native_home_present"]:
+                (base/NATIVE_DIRECTORY).mkdir(mode=0o700)
+                for relative in dirs:
+                    (base/NATIVE_DIRECTORY/relative).mkdir(mode=0o700,parents=True,exist_ok=True)
+                originals.extend(backup/NATIVE_DIRECTORY/relative for relative in native)
             if len(originals) != verified["file_count"]:
                 raise MigrationRejected("backup entry count changed before restore")
             restored_spool_count = 0
@@ -490,7 +751,8 @@ class MigrationPlan:
                 relative = original.relative_to(backup)
                 restored = base / relative
                 shutil.copyfile(str(original), str(restored))
-                restored.chmod(0o600)
+                restored.chmod(native[relative.relative_to(NATIVE_DIRECTORY).as_posix()]["mode"]
+                               if relative.parts[0]==NATIVE_DIRECTORY else 0o600)
                 if _digest(restored) != _digest(original):
                     raise MigrationRejected("restore content mismatch")
                 if original.parent == backup / "spool":
@@ -504,13 +766,22 @@ class MigrationPlan:
             restored_attachments = _attachment_inventory(base / "bot.sqlite3",base / ATTACHMENT_DIRECTORY,immutable=True)
             if len(restored_attachments) != verified["attachment_count"]:
                 raise MigrationRejected("restored attachment count mismatch")
+            if _native_inventory(base/NATIVE_DIRECTORY if verified["native_home_present"] else None,required)!=(native,dirs,threads):
+                raise MigrationRejected("restored native history differs")
+            # Integrity check every copied native SQLite DB in the disposable
+            # tree, including its paired WAL. Never open live Codex state.
+            for relative in native:
+                if relative.endswith((".sqlite",".sqlite3",".db")):
+                    _sqlite_check(base/NATIVE_DIRECTORY/relative)
             if _check_linked_ledgers(base / "bot.sqlite3", agent) != verified["linked_run_count"]:
                 raise MigrationRejected("restored ledger linkage differs")
         return {"restore_rehearsed": True,
                 "source_was_not_modified": True, "verified_files": verified["file_count"],
                 "agent_ledger_present": verified["agent_ledger_present"],
                 "linked_run_count": verified["linked_run_count"],
-                "attachment_count": verified["attachment_count"]}
+                "attachment_count": verified["attachment_count"],
+                "native_file_count":verified["native_file_count"],"native_thread_count":verified["native_thread_count"],
+                "native_home_present":verified["native_home_present"],"native_resume_exercised":False}
 
     def unify(self, backup_dir: pathlib.Path, lock_path: pathlib.Path) -> dict:
         """One-time, quiesced archive migration. No automatic legacy resume.
@@ -592,6 +863,11 @@ class MigrationPlan:
                     if _attachment_inventory(self.bot_db,self.bot_db.parent / ATTACHMENT_DIRECTORY) != _attachment_inventory(backup/"bot.sqlite3",backup/ATTACHMENT_DIRECTORY,immutable=True):
                         raise MigrationRejected("live attachments differ from paired backup")
                     _check_no_staged_outputs(self.bot_db)
+                    required,homes=_native_bindings(self.bot_db)
+                    live_native=self._native_home(homes)
+                    if _native_inventory(live_native,required)!=_native_inventory(
+                            backup/NATIVE_DIRECTORY if rehearsed["native_home_present"] else None,required):
+                        raise MigrationRejected("live native history differs from paired backup")
                     source=None
                     if rehearsed["agent_ledger_present"]:
                         _private_database(self.agent_db)
