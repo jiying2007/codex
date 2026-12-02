@@ -133,7 +133,7 @@ class NativeRpc:
                         raw = bytes(buffer[:end])
                         del buffer[:end + 1]
                         try:
-                            frame = json.loads(raw, object_pairs_hook=_unique_pairs,
+                            frame = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs,
                                                parse_constant=_reject_constant)
                         except (ValueError, RecursionError) as exc:
                             raise RpcFault("invalid_json") from exc
@@ -198,7 +198,7 @@ class NativeRpc:
                 self._events.append(NativeEvent(frame, token))
             self._condition.notify_all()
 
-    def _send(self, frame, deadline):
+    def _send(self, frame, deadline, *, token=None):
         payload = _encode(frame) + b"\n"
         if len(payload) > MAX_FRAME:
             raise RpcFault("oversize_request")
@@ -209,24 +209,33 @@ class NativeRpc:
         try:
             with self._condition:
                 self._check()
-            with selectors.DefaultSelector() as selector:
-                selector.register(self.process.stdin, selectors.EVENT_WRITE)
-                offset = 0
-                while offset < len(payload):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        raise RpcFault("rpc_timeout")
-                    try:
-                        written = os.write(self.process.stdin.fileno(), payload[offset:])
-                    except BlockingIOError:
-                        continue
-                    if written <= 0:
-                        raise RpcFault("rpc_write_failed")
-                    offset += written
-        except (OSError, RpcFault) as exc:
-            code = str(exc) if isinstance(exc, RpcFault) else "rpc_write_failed"
-            self._fail(code)
-            raise RpcFault(code) from None
+                # Check after taking the writer lock, not while queued behind
+                # another write. A resolved request cannot be sent once known
+                # stale. Remote resolution racing bytes in flight remains unknown.
+                if token is not None:
+                    key = _typed_id(token.request_id)
+                    if self._server.get(key) != token:
+                        raise RpcFault("stale_server_request")
+                    self._server.pop(key)
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(self.process.stdin, selectors.EVENT_WRITE)
+                    offset = 0
+                    while offset < len(payload):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise RpcFault("rpc_timeout")
+                        try:
+                            written = os.write(self.process.stdin.fileno(), payload[offset:])
+                        except BlockingIOError:
+                            continue
+                        if written <= 0:
+                            raise RpcFault("rpc_write_failed")
+                        offset += written
+            except (OSError, RpcFault) as exc:
+                code = str(exc) if isinstance(exc, RpcFault) else "rpc_write_failed"
+                self._fail(code)
+                raise RpcFault(code) from None
         finally:
             self._writer.release()
 
@@ -281,13 +290,8 @@ class NativeRpc:
         """
         if not isinstance(token, ServerRequestToken) or token.generation != self.generation:
             raise RpcFault("stale_server_request")
-        key = _typed_id(token.request_id)
-        with self._condition:
-            self._check()
-            if self._server.get(key) != token:
-                raise RpcFault("stale_server_request")
-            self._server.pop(key)
-        self._send({"id": token.request_id, "result": result}, time.monotonic() + timeout)
+        self._send({"id": token.request_id, "result": result},
+                   time.monotonic() + timeout, token=token)
 
     def close(self):
         """Invalidate tokens and stop the reader; the owner reaps the process."""
