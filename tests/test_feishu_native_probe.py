@@ -104,6 +104,16 @@ class NativeProbeTests(unittest.TestCase):
             with self.assertRaisesRegex(probe.ProbeError, "schema_missing_or_invalid"):
                 probe.inventory(path)
 
+    def test_private_home_created_before_native_start(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            probe.prepare_private_home(work)
+            for name in ("codex", "config", "cache", "data", "state"):
+                path = work / "home" / name
+                self.assertTrue(path.is_dir())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertTrue((work / "schemas").is_dir())
+
     def test_sandbox_positive_mounts(self):
         argv = probe.sandbox_prefix(Path("/usr/bin/bwrap"), Path("/home/private/codex"),
                                     Path("/tmp/private-probe"))

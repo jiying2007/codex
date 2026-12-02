@@ -15,6 +15,7 @@ import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -191,17 +192,29 @@ def _stop(process):
     return process.returncode
 
 
-def observe_rpc(argv, timeout, env):
-    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, env=env, bufsize=0,
-                            start_new_session=True)
-    try:
-        result = ReadOnlyRPC(proc, timeout).observe()
-    finally:
-        exit_code = _stop(proc)
-    if exit_code != 0:
-        raise ProbeError("rpc_shutdown_failed")
-    return result
+def observe_rpc(argv, timeout, env, diagnostic=False):
+    # Keep stderr private by default. Diagnostic output is opt-in and intended
+    # for the credential-free reference runner; never publish live Bot logs.
+    with tempfile.TemporaryFile(mode="w+b") as errors:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=errors, env=env, bufsize=0,
+                                start_new_session=True)
+        try:
+            try:
+                result = ReadOnlyRPC(proc, timeout).observe()
+            finally:
+                exit_code = _stop(proc)
+            if exit_code != 0:
+                raise ProbeError("rpc_shutdown_failed")
+            return result
+        except (ProbeError, OSError):
+            if diagnostic:
+                errors.seek(max(0, errors.seek(0, os.SEEK_END) - 4096))
+                # JSON encoding prevents control characters/log command injection.
+                print("isolated_probe_stderr=" + json.dumps(
+                    errors.read(4096).decode("utf-8", errors="replace")),
+                    file=sys.stderr)
+            raise
 
 
 def sandbox_prefix(bwrap, codex, work):
@@ -230,7 +243,16 @@ def sandbox_prefix(bwrap, codex, work):
     return argv
 
 
-def probe(codex_bin, timeout):
+def prepare_private_home(work):
+    # Codex requires CODEX_HOME to exist before the native process starts.
+    home = work / "home"
+    home.mkdir(mode=0o700)
+    for name in ("codex", "config", "cache", "data", "state"):
+        (home / name).mkdir(mode=0o700)
+    (work / "schemas").mkdir(mode=0o700)
+
+
+def probe(codex_bin, timeout, diagnostic=False):
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise ProbeError("bubblewrap_unavailable")
@@ -243,8 +265,7 @@ def probe(codex_bin, timeout):
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
     with tempfile.TemporaryDirectory(prefix="feishu-native-probe-") as root:
         work = Path(root)
-        (work / "home").mkdir(mode=0o700)
-        (work / "schemas").mkdir(mode=0o700)
+        prepare_private_home(work)
         prefix = sandbox_prefix(Path(bwrap).resolve(), codex, work)
         version = subprocess.run(prefix + ["--version"], env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -256,7 +277,7 @@ def probe(codex_bin, timeout):
                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=timeout, check=True)
         schemas = inventory(work / "schemas")
-        rpc = observe_rpc(prefix + ["app-server", "--listen", "stdio://"], timeout, env)
+        rpc = observe_rpc(prefix + ["app-server", "--listen", "stdio://"], timeout, env, diagnostic)
         return {
             "codex_version": version.decode("ascii").strip(),
             "schema": schemas,
@@ -275,11 +296,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex-bin", required=True, help="trusted standalone native executable")
     parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument("--diagnostic", action="store_true",
+                        help="opt-in bounded stderr for isolated reference runner only; do not publish host diagnostics")
     args = parser.parse_args()
     if not 1 <= args.timeout <= 120:
         parser.error("--timeout must be 1..120 seconds")
     try:
-        result = probe(args.codex_bin, args.timeout)
+        result = probe(args.codex_bin, args.timeout, args.diagnostic)
     except (ProbeError, OSError, subprocess.SubprocessError) as exc:
         result = {"status": "BLOCKED", "reason": str(exc) if isinstance(exc, ProbeError)
                   else type(exc).__name__, "model_calls": 0, "production_qualified": False}
