@@ -6,13 +6,16 @@
 
 ```bash
 rtk bash ~/codex/scripts/knowledge-provider.sh archive \
+  --require-workspace --cwd "$PWD" \
   --subject project:knowledge-hub --source /tmp/reusable-conclusion.md \
   --kind validation --sanitized --apply
 ```
 
-先通过 Provider context 的 `--execution-project` 或 `--workspace` 核定执行主体，跨项目查询用 `--retrieval-project`。归档始终显式传 `--subject`。正文只能是结论、证据、风险和下一步，不保存原始会话、日志、秘密或设备标识。`--sanitized` 是内容边界声明，服务端仍执行安全扫描。
+上例从 Knowledge Hub 仓库根目录执行。常规项目会话先用实际仓库根目录调用 `context --cwd <项目仓库绝对根目录> --task-type archive`，核对执行主体和归档资格。归档使用同一目录、显式 `--subject` 和 `--require-workspace`。临时源码或构建目录里的查询不改变归档主体。跨项目检索可用 `--retrieval-project`。正文只保存脱敏的结论和证据，Provider 仍会扫描秘密和原始材料。
 
-`context --help` 返回只读结构化帮助；`status` 的 context capability 给出合法 `task_types`，普通分析使用 `general`。任务类型不接受 `analysis` 或其他自行命名的别名。参数错误保持 `BLOCKED/SCHEMA_INVALID`，可选 `diagnostics` 只给出字段、问题类别和合法值，不回显输入内容、路径或凭据。
+接入新工作区时使用 `register --connect --project <项目 ID> --name <显示名称> --cwd <项目仓库绝对根目录> --declaration-file <真实请求文件>`。先 dry-run，随后用明确授权执行 `--apply`。按 `CONNECTED` 和 `persisted=true` 确认接入。对于 `DECLARATION_UNATTESTED`，核对当前线程真实请求和声明凭据。已登记项目重跑可以省略 `--name`。需要登记版本库身份时同时传入 `--repository-id` 和 `--remote-url`。
+
+`context --help` 返回只读结构化帮助；`status` 的 context capability 给出合法 `task_types`，普通分析使用 `general`。任务类型不接受 `analysis` 或其他自行命名的别名。参数错误保持 `BLOCKED/SCHEMA_INVALID`。路由诊断可以包含期望项目、解析出的项目及目录摘要。回执不回显原始路径或凭据。
 
 会话结论分别报告查询成功与否、`authority_lanes` 的权威/候选内容、归档操作及回执。`context` 不写入长期知识；未执行 `archive` 时无需持久化回执。查询成功但只有 reviewing 内容时，应说明“查询成功，命中待复核候选，未取得已发布权威事实”；不得因此报告工具不可用。只有 archive/reconcile 的明确成功与 `persisted=true` 才支持候选归档成功声明。
 
