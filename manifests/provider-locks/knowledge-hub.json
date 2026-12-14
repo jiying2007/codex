@@ -2,11 +2,11 @@
   "schema_version": 1,
   "provider": "knowledge-hub",
   "repository": "jiying2007/knowledge-hub",
-  "provider_commit": "217b1bc6a51ccf1712561662de299f2e5c0fffc2",
+  "provider_commit": "9a224ca0047332b5ede3464eafcad0c06fa83780",
   "protocol_version": 4,
-  "source_manifest_sha256": "68e18d869995937025675127929f07bcf9052cecf360e7ddc8bf0f162c35ec85",
+  "source_manifest_sha256": "cf0588cd5470efe3fa05a07d1ae22d2cbcca8980f44df612899cdd60b2da8db1",
   "status": "reviewing",
-  "readiness": "LOCAL_REVIEWED_SOURCE_SET_BOUND",
+  "readiness": "SOURCE_SET_BOUND",
   "public_interfaces": [
     "status",
     "context",
@@ -33,6 +33,5 @@
     "unresolved_project_route_is_needs_review_or_blocked": true
   },
   "known_blockers": [],
-  "source_state": "reviewed-worktree",
-  "source_change_sha256": "4e29e51784b3f2416b9127f9573e9a7c12dc8d88ed508442ed0a6616c7cf130d"
+  "source_state": "canonical-commit"
 }
