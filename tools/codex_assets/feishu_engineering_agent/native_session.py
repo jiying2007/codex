@@ -35,7 +35,7 @@ def valid_goal_budget(value):
     return type(value) is int and MIN_GOAL_TOKENS<=value<=MAX_GOAL_TOKENS
 
 
-def native_server_args(config, accounting_id=None, *, goal_token_budget=0):
+def native_server_args(config, accounting_id=None, *, goal_token_budget=0, scoped_permissions=False):
     """One production and qualification command constructor, no exec fallback."""
     from .budget import provider_overrides, provider_session_overrides
     args = provider_overrides(config)
@@ -49,6 +49,7 @@ def native_server_args(config, accounting_id=None, *, goal_token_budget=0):
         "-c", 'sandbox_workspace_write.network_access=false',
         # Default-mode user questions remain explicit native interactions.
         "-c", 'features.default_mode_request_user_input=true',
+        "-c", "features.request_permissions_tool="+("true" if scoped_permissions else "false"),
         # include_only is a filter, not an environment source. The native
         # Linux sandbox launcher needs a real PATH to find system Bubblewrap.
         # Do not inherit the server's dedicated provider credential.

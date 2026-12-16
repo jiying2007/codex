@@ -24,14 +24,17 @@ INTERACTION_OUTPUT = "FEISHU_REFERENCE_INTERACTION_OUTPUT"
 ANSWER = "Option A"
 GOAL_INPUT = "FEISHU_REFERENCE_GOAL_INPUT"
 GOAL_OUTPUT = "FEISHU_REFERENCE_GOAL_OUTPUT"
+PERMISSION_INPUT = "FEISHU_REFERENCE_PERMISSION_INPUT"
+PERMISSION_OUTPUT = "FEISHU_REFERENCE_PERMISSION_OUTPUT"
 ACCOUNTING = {"first":"018f0000-0000-4000-8000-000000000021",
               "second":"018f0000-0000-4000-8000-000000000022",
               "interaction":"018f0000-0000-4000-8000-000000000023",
-              "goal":"018f0000-0000-4000-8000-000000000024"}
+              "goal":"018f0000-0000-4000-8000-000000000024",
+              "permission":"018f0000-0000-4000-8000-000000000025"}
 
 
 def expected_requests(stage):
-    return 3 if stage in ("interaction","goal") else 1
+    return 3 if stage in ("interaction","goal","permission") else 1
 
 
 def sse_output(stage, request_number):
@@ -39,6 +42,18 @@ def sse_output(stage, request_number):
     if stage=="goal" and request_number==2:
         item={"type":"function_call","call_id":"reference-goal-complete","name":"update_goal",
               "arguments":json.dumps({"status":"complete"})}
+    elif stage=="permission" and request_number<3:
+        if request_number==1:
+            name="request_permissions"
+            arguments={"permissions":{"file_system":{"write":["/work/permission-output"]}},
+                       "reason":"Synthetic empty workspace subdirectory confirmation."}
+            call_id="reference-file-permission"
+        else:
+            name="exec_command"
+            arguments={"cmd":"printf 'approved-reference' > /work/permission-output/reference.log; /usr/bin/cat /work/permission-output/reference.log",
+                       "workdir":"/work","yield_time_ms":5000}
+            call_id="reference-file-command"
+        item={"type":"function_call","call_id":call_id,"name":name,"arguments":json.dumps(arguments)}
     elif stage=="interaction" and request_number<3:
         if request_number==1:
             name="request_user_input"
@@ -57,7 +72,8 @@ def sse_output(stage, request_number):
         item={"type":"function_call","call_id":call_id,"name":name,"arguments":json.dumps(arguments)}
     else:
         output={"first":FIRST_OUTPUT,"second":SECOND_OUTPUT,"interaction":INTERACTION_OUTPUT,
-                "goal":GOAL_OUTPUT if request_number==3 else "Reference goal made measurable progress."}[stage]
+                "goal":GOAL_OUTPUT if request_number==3 else "Reference goal made measurable progress.",
+                "permission":PERMISSION_OUTPUT}[stage]
         item={"type":"message","role":"assistant","id":"msg_"+stage+"_"+str(request_number),
               "content":[{"type":"output_text","text":output}]}
         if stage=="goal":
@@ -84,6 +100,8 @@ def main():
         observation.update(question_tool_advertised=False,answer_observed=False,decline_observed=False)
     if stage=="goal":
         observation.update(goal_tool_advertised=False,goal_completion_output=False)
+    if stage=="permission":
+        observation.update(permission_tool_advertised=False,scoped_grant_observed=False,file_command_observed=False)
     class Gateway(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
@@ -112,7 +130,7 @@ def main():
                     return
                 # Inspect only the synthetic marker text, never store prompt data.
                 serialized = json.dumps(items,ensure_ascii=True)
-                current = {"first":FIRST_INPUT,"second":SECOND_INPUT,"interaction":INTERACTION_INPUT,"goal":GOAL_INPUT}[stage]
+                current = {"first":FIRST_INPUT,"second":SECOND_INPUT,"interaction":INTERACTION_INPUT,"goal":GOAL_INPUT,"permission":PERMISSION_INPUT}[stage]
                 if current not in serialized:
                     self.send_error(400)
                     return
@@ -154,6 +172,39 @@ def main():
                             self.send_error(400)
                             return
                         observation["goal_completion_output"]=True
+                if stage=="permission":
+                    # Diagnostic for this fixed, credential-free stage only:
+                    # distinguish exact native tool-output shape from rejection.
+                    if number in (2,3):
+                        call_id="reference-file-permission" if number==2 else "reference-file-command"
+                        matched=[item for item in items if isinstance(item,dict) and item.get("call_id")==call_id
+                                 and item.get("type")=="function_call_output"]
+                        if matched:
+                            print("synthetic_permission_output="+json.dumps(
+                                {"request":number,"output":str(matched[0].get("output",""))[:1400]}),
+                                file=sys.stderr,flush=True)
+                    if number==1:
+                        if not any(isinstance(tool,dict) and tool.get("name")=="request_permissions" for tool in request.get("tools",[])):
+                            self.send_error(400)
+                            return
+                        observation["permission_tool_advertised"]=True
+                    elif number==2:
+                        if not any(isinstance(item,dict) and item.get("type")=="function_call_output"
+                                   and item.get("call_id")=="reference-file-permission"
+                                   and "permission-output" in json.dumps(item)
+                                   and "write" in json.dumps(item)
+                                   and "turn" in json.dumps(item)
+                                   for item in items):
+                            self.send_error(400)
+                            return
+                        observation["scoped_grant_observed"]=True
+                    elif number==3:
+                        if not any(isinstance(item,dict) and item.get("type")=="function_call_output"
+                                   and item.get("call_id")=="reference-file-command"
+                                   and "approved-reference" in json.dumps(item) for item in items):
+                            self.send_error(400)
+                            return
+                        observation["file_command_observed"]=True
                 observation["verified_requests"]+=1
                 body = sse_output(stage,number)
                 self.send_response(200)
@@ -187,6 +238,10 @@ def main():
             return 1
     if stage=="goal":
         expected.update(goal_tool_advertised=True,goal_completion_output=True)
+    if stage=="permission":
+        expected.update(permission_tool_advertised=True,scoped_grant_observed=True,file_command_observed=True)
+        if Path("/work/permission-output/reference.log").read_bytes()!=b"approved-reference":
+            return 1
     if process.returncode or observation != expected:
         return 1
     return 0

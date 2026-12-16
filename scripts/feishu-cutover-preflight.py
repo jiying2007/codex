@@ -282,9 +282,9 @@ def native_observation(root,values,policy,search_path,path_basis):
                 or not all(synthetic.get(name) is True for name in ("native_turn_completed",
                    "native_thread_resumed","native_history_observed","native_paired_restore_resumed","accounting_header_verified",
                    "native_question_answered","native_command_declined","native_declined_command_not_executed",
-                   "native_goal_completed"))
+                   "native_goal_completed","native_scoped_file_permission"))
                 or synthetic.get("native_goal_turn_count")!=2
-                or synthetic.get("real_model_calls")!=0 or synthetic.get("synthetic_responses")!=8):
+                or synthetic.get("real_model_calls")!=0 or synthetic.get("synthetic_responses")!=11):
             raise ValueError("unqualified native receipt")
         schema=evidence["schema"]
         for name in ("ClientRequest","ServerRequest","ServerNotification"):
@@ -298,7 +298,7 @@ def native_observation(root,values,policy,search_path,path_basis):
         result["reason"]="native_probe_failed_or_evidence_mismatch"
         return result
     result.update(status="PASS",codex_version=version,codex_binary_sha256=codex_hash,
-                  isolation_binary_sha256=bwrap_hash,synthetic_responses=8,native_goal_completed=True,native_goal_turn_count=2,
+                  isolation_binary_sha256=bwrap_hash,synthetic_responses=11,native_scoped_file_permission=True,native_goal_completed=True,native_goal_turn_count=2,
                   native_paired_restore_resumed=True,
                   native_turn_resume=True,native_question_answer=True,native_command_decline=True,
                   native_file_boundary=True,

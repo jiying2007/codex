@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import pathlib
 import re
+import stat
 import threading
 import time
 import uuid
@@ -71,10 +74,118 @@ def _unique(pairs):
     return result
 
 
-def response_for(method, params, action, body=""):
+def scoped_file_permissions(params,binding,*,host_root=None,protected=()):
+    """Confirm exact file reads or empty write directories inside the workspace.
+
+    The qualified native Linux sandbox treats a writable root as a directory;
+    granting a file as a write root can crash it. Never approve such grants.
+    Reject network, special/glob paths, nonempty write directories, unknown
+    environments and session-wide grants. The fixture
+    may supply its explicitly mapped host root; production uses native cwd.
+    """
+    def reject():
+        raise IntakeRejected("该原生请求不属于已允许的普通文件读取或空子目录写入；禁止扩大权限。")
+    if (binding is None or binding.mode not in ("read-only","workspace-write")
+            or not isinstance(params,dict) or params.get("cwd")!=binding.cwd
+            or params.get("threadId")!=binding.thread_id
+            or params.get("environmentId") not in (None,"local")):
+        reject()
+    permissions=params.get("permissions")
+    if not isinstance(permissions,dict) or set(permissions)-{"fileSystem","network"}:
+        reject()
+    network=permissions.get("network")
+    if network is not None and (not isinstance(network,dict) or set(network)!={"enabled"}
+                                or network["enabled"] is not False):
+        reject()
+    fs=permissions.get("fileSystem")
+    if (not isinstance(fs,dict) or set(fs)-{"entries","read","write","globScanMaxDepth"}
+            or fs.get("globScanMaxDepth") is not None):
+        reject()
+    entries=fs.get("entries")
+    if not isinstance(entries,list) or not 1<=len(entries)<=8:
+        reject()
+    runtime=pathlib.PurePosixPath(binding.cwd)
+    host=pathlib.Path(host_root if host_root is not None else binding.cwd)
+    try:
+        if (not runtime.is_absolute() or str(runtime)!=binding.cwd or not host.is_absolute()
+                or host.resolve(strict=True)!=host or not host.is_dir()):
+            reject()
+    except (OSError,RuntimeError):
+        reject()
+    normalized=[]
+    seen=set()
+    for entry in entries:
+        if (not isinstance(entry,dict) or set(entry)!={"path","access"}
+                or entry["access"] not in ("read","write")
+                or (entry["access"]=="write" and binding.mode!="workspace-write")):
+            reject()
+        path=entry["path"]
+        if (not isinstance(path,dict) or set(path)!={"type","path"} or path["type"]!="path"
+                or not isinstance(path["path"],str) or not 0<len(path["path"])<=512
+                or not path["path"].isprintable() or "\\" in path["path"]):
+            reject()
+        native=pathlib.PurePosixPath(path["path"])
+        try:
+            rel=native.relative_to(runtime)
+            if (str(native)!=path["path"] or not rel.parts
+                    or any(part.startswith(".") or part.lower() in
+                           ("auth.json","credentials.json","secrets.yaml","id_rsa","id_ed25519")
+                           or part.lower().endswith((".pem",".p12",".pfx",".key"))
+                           for part in rel.parts)):
+                reject()
+            actual=host.joinpath(*rel.parts)
+            if actual.resolve(strict=True)!=actual:
+                reject()
+            for blocked in protected:
+                blocked=pathlib.Path(blocked)
+                if actual==blocked or blocked in actual.parents or actual in blocked.parents:
+                    reject()
+            meta=actual.lstat()
+            if meta.st_uid!=os.getuid() or meta.st_mode&0o022:
+                reject()
+            if entry["access"]=="read":
+                if not stat.S_ISREG(meta.st_mode) or meta.st_nlink!=1:
+                    reject()
+            else:
+                # Codex expects directory-valued write roots. A pre-existing
+                # empty real subdirectory is the only admissible write grant;
+                # no sibling, parent, .git or arbitrary broad root is added.
+                if not stat.S_ISDIR(meta.st_mode) or any(actual.iterdir()):
+                    reject()
+        except (OSError,ValueError,RuntimeError):
+            reject()
+        key=(entry["access"],str(native))
+        if key in seen:
+            reject()
+        seen.add(key)
+        normalized.append({"path":{"type":"path","path":str(native)},"access":entry["access"]})
+    # The pinned protocol may include its legacy projection alongside entries.
+    # A conflicting projection must never be accepted.
+    for access in ("read","write"):
+        projection=fs.get(access)
+        if projection is not None:
+            if (not isinstance(projection,list) or any(not isinstance(x,str) for x in projection)
+                    or len(set(projection))!=len(projection)
+                    or set(projection)!={value for mode,value in seen if mode==access}):
+                reject()
+    return {"permissions":{"fileSystem":{"entries":normalized}},"scope":"turn"}
+
+
+def permission_protected_paths(config):
+    values=[config.state_db,config.lock_file,*config.deny_read_paths]
+    values.extend(config.state_db.with_name(config.state_db.name+suffix) for suffix in ("-wal","-shm"))
+    values.extend(config.state_db.parent/name for name in
+                  ("feishu-pending-jobs","feishu-attachments","feishu-output-staging"))
+    if config.agent_codex_home is not None:
+        values.append(config.agent_codex_home)
+    return tuple(values)
+
+
+def response_for(method, params, action, body="", *, binding=None,host_root=None,protected=()):
     if action == "approve":
-        # A native accept can bypass the nested sandbox. A chat reply cannot
-        # expand the controller's credential, filesystem or network boundary.
+        if method==PERMISSIONS and binding is not None and not body:
+            return scoped_file_permissions(params,binding,host_root=host_root,protected=protected)
+        # Command/file-change accept can bypass the inner sandbox.
         raise IntakeRejected("当前安全策略不允许飞书批准沙箱外执行或权限扩张；请拒绝请求或停止任务。")
     if action == "deny":
         if method in (COMMAND, FILE):
@@ -198,7 +309,7 @@ class NativeInteractions:
         value = redact_native_text(self.config,value)
         return "".join(ch if ch.isprintable() else " " for ch in value)[:800]
 
-    def _render(self, identity, token, params):
+    def _render(self, identity, token, params, session=None):
         title = "原生交互 " + identity + "（" + token.method + "）"
         if token.method == QUESTION:
             questions = _questions(params)
@@ -211,6 +322,16 @@ class NativeInteractions:
                     lines.append("允许自定义非敏感回答。")
             lines.append("同一话题回复 /answer " + identity + ' {"问题ID":"回答"}；勿发送密码或密钥。')
             return "\n".join(lines)
+        if token.method==PERMISSIONS and session is not None:
+            try:
+                response=scoped_file_permissions(params,session.binding,protected=permission_protected_paths(self.config))
+                root=pathlib.PurePosixPath(session.binding.cwd)
+                paths=[entry["access"]+" "+self._safe(str(pathlib.PurePosixPath(entry["path"]["path"]).relative_to(root)))
+                       for entry in response["permissions"]["fileSystem"]["entries"]]
+                return (title+"\n仅确认当前工作区已允许的普通文件读取或空子目录写入（仅本回合；不增加网络或命令权限）：\n"+
+                        "\n".join(paths)+"\n同话题回复 /approve "+identity+" 或 /deny "+identity)
+            except IntakeRejected:
+                pass
         # Raw commands, file changes and network targets are intentionally
         # not exposed by this restrictive adapter; they are untrusted.
         return (title + "\n该请求可能扩大内层沙箱或外部工具权限，当前策略不允许批准。"
@@ -236,11 +357,11 @@ class NativeInteractions:
         identity = uuid.uuid4().hex
         if _hash(params) != token.params_sha256:
             raise IntakeRejected("native_request_payload_changed")
-        message = self._render(identity, token, params)
         with self._lock:
             session = self._live.get(task_id)
             if session is None or token.generation != session.connection.generation:
                 return False
+            message = self._render(identity, token, params,session)
             with self.store._connect() as db:
                 db.execute("INSERT INTO engineering_native_interactions "
                            "(interaction_id,task_id,generation,native_id,method,thread_id,turn_id,params_sha256,expires_at,status) "
@@ -319,7 +440,9 @@ class NativeInteractions:
                 row = db.execute("SELECT status,expires_at FROM engineering_native_interactions WHERE interaction_id=?",
                                  (identity,)).fetchone()
             if row is not None and row["status"] == "pending" and row["expires_at"] > int(time.time()):
-                messages.append(self._render(identity, token, params))
+                with self._lock:
+                    session=self._live.get(task_id)
+                messages.append(self._render(identity,token,params,session))
         return "\n\n".join(messages[:5])[:12000] if messages else "当前授权话题无有效待确认请求。"
 
     def respond(self, event, topic, allowed, identity, action, body):
@@ -338,7 +461,8 @@ class NativeInteractions:
                 raise IntakeRejected("native_request_payload_changed")
             if redact_native_text(self.config,body) != body:
                 raise IntakeRejected("禁止通过原生回答传递凭据。")
-            response = response_for(token.method, params, action, body)
+            response = response_for(token.method,params,action,body,binding=session.binding,
+                                    protected=permission_protected_paths(self.config))
             # Claim durable intent before writing the original RPC once.
             with self.store._connect() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -364,6 +488,12 @@ class NativeInteractions:
                            (event.event_key,_hash(response),identity))
         def authorize(candidate, payload):
             self._scope(task_id, event, topic, allowed)
+            if action=="approve":
+                # Re-evaluate file identity and the currently bound native
+                # policy immediately before consuming the original RPC.
+                if response_for(token.method,params,action,body,binding=session.binding,
+                                protected=permission_protected_paths(self.config))!=payload:
+                    return False
             with self.store._connect() as db:
                 row = db.execute("SELECT status,decision_event,decision_sha256,expires_at FROM "
                                  "engineering_native_interactions WHERE interaction_id=?", (identity,)).fetchone()

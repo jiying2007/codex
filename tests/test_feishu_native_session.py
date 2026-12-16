@@ -290,6 +290,50 @@ class NativeSessionTests(unittest.TestCase):
             with self.assertRaisesRegex(NativeTurnError,"thread_release_while_running"):
                 value.release_thread()
 
+    def test_scoped_permission_only_existing_read_files_and_empty_write_subdirectories(self):
+        import pathlib
+        import tempfile
+        from dataclasses import replace
+        from tools.codex_assets.feishu_engineering_agent.native_session import ThreadBinding
+        from tools.codex_assets.feishu_engineering_agent.native_interactions import response_for,PERMISSIONS,COMMAND
+        from tools.codex_assets.feishu_engineering_agent.models import IntakeRejected
+        with tempfile.TemporaryDirectory() as temp:
+            host=pathlib.Path(temp)
+            target=host/"result.log"
+            target.write_text("fixture")
+            target.chmod(0o600)
+            binding=ThreadBinding(THREAD,"/work","fixture-model","fixture-provider","workspace-write")
+            (host/"output").mkdir(mode=0o700)
+            def params(path="/work/output",access="write",network=None,**extra):
+                return {"threadId":THREAD,"cwd":"/work","permissions":{
+                    "network":network,"fileSystem":{"entries":[{"path":{"type":"path","path":path},"access":access}]}},**extra}
+            response=response_for(PERMISSIONS,params(),"approve",binding=binding,host_root=host)
+            self.assertEqual({"permissions":{"fileSystem":{"entries":[
+                {"path":{"type":"path","path":"/work/output"},"access":"write"}]}},"scope":"turn"},response)
+            readonly=replace(binding,mode="read-only")
+            self.assertEqual("turn",response_for(PERMISSIONS,params("/work/result.log",access="read"),"approve",
+                                                binding=readonly,host_root=host)["scope"])
+            link=host/"link.log"
+            link.symlink_to(target)
+            (host/"directory").mkdir()
+            (host/"directory"/"existing").write_text("fixture")
+            malformed=params()
+            malformed["permissions"]["fileSystem"]["read"]=["/outside"]
+            for request in (params("/outside/result.log"),params("/work/../result.log"),
+                            params("/work"),params("/work/directory"),params("/work/link.log"),
+                            params("/work/missing.log"),params("/work/result.log"),params("/work/output",access="read"),
+                            params(network={"enabled":True}),
+                            params(environmentId="remote"),malformed):
+                with self.subTest(request=request),self.assertRaises(IntakeRejected):
+                    response_for(PERMISSIONS,request,"approve",binding=binding,host_root=host)
+            with self.assertRaises(IntakeRejected):
+                response_for(PERMISSIONS,params(),"approve",binding=readonly,host_root=host)
+            with self.assertRaises(IntakeRejected):
+                response_for(PERMISSIONS,params(),"approve",binding=binding,host_root=host,protected=[host/"output"])
+            with self.assertRaises(IntakeRejected):
+                response_for(COMMAND,params(),"approve",binding=binding,host_root=host)
+            self.assertEqual({"permissions":{},"scope":"turn"},response_for(PERMISSIONS,params(),"deny"))
+
     def test_interrupt_uses_exact_active_turn(self):
         with session("interrupt") as value, ThreadPoolExecutor(max_workers=1) as pool:
             bind(value)

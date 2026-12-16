@@ -759,6 +759,66 @@ class FeishuCodexBotTest(unittest.TestCase):
             self.assertEqual("completed",db.execute("SELECT status FROM engineering_native_turns WHERE task_id=?",
                                                     (task_id,)).fetchone()[0])
 
+    def test_scoped_permission_confirmed_by_exact_feishu_owner(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tools.codex_assets.feishu_engineering_agent.models import InboundEvent,IntakeRejected
+        self.policy.update(engineering_enabled=True,rate_limit_count=10)
+        cfg=self.agent_config()
+        target=self.tmp/"permission.log"
+        target.write_text("fixture")
+        target.chmod(0o600)
+        store=feishu_codex_bot.StateStore(cfg.state_db)
+        transport=mock.Mock()
+        runner=feishu_codex_bot.CodexRunner(cfg)
+        bot=feishu_codex_bot.FeishuCodexBot(cfg,transport,runner,store)
+        task=self.event(message_id="om_scoped_permission",text="分析日志")
+        task.header=types.SimpleNamespace(tenant_key="tenant")
+        task.event.message.chat_type="p2p"
+        bot.on_message(task)
+        task_id=store.pending()[0]["id"]
+        job=bot._decode_job(bot.spool.get(task_id),store.queued_task(task_id))
+        self.assertTrue(store.claim_queued(task_id))
+        with native_process_fixture(self,case="permission") as (popen,processes):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(runner.run,job,"",persistent_session=True)
+                deadline=time.monotonic()+8
+                identity=""
+                while time.monotonic()<deadline:
+                    with store._connect() as db:
+                        row=db.execute("SELECT interaction_id,status FROM engineering_native_interactions WHERE task_id=?",(task_id,)).fetchone()
+                    if row is not None and row["status"]=="pending":
+                        identity=row["interaction_id"]
+                        break
+                    if future.done():
+                        future.result()
+                    time.sleep(.02)
+                self.assertTrue(identity)
+                text="/approve "+identity
+                owner=InboundEvent("feishu_message","tenant",cfg.target_chat_id,"ou_owner","om_grant",text)
+                other=InboundEvent("feishu_message","tenant",cfg.target_chat_id,"ou_other","om_wrong",text)
+                allowed=frozenset({"codex"})
+                topic="root:om_scoped_permission"
+                listing=bot._native_interactions.pending(owner,topic,allowed)
+                self.assertIn("read permission.log",listing)
+                self.assertIn(text,listing)
+                self.assertNotIn(str(self.tmp),listing)
+                with self.assertRaises(IntakeRejected):
+                    bot._native_interactions.respond(other,topic,allowed,identity,"approve","")
+                answer=self.event(message_id="om_grant",text=text)
+                answer.header=task.header
+                answer.event.message.chat_type="p2p"
+                answer.event.message.root_id="om_scoped_permission"
+                bot.on_message(answer)
+                self.assertEqual("完成",future.result(timeout=15).text)
+        self.assertEqual(0,processes[0].returncode)
+        self.assertIn("features.request_permissions_tool=true",popen.call_args.args[0])
+        with store._connect() as db:
+            row=db.execute("SELECT status,decision_sha256 FROM engineering_native_interactions WHERE interaction_id=?",(identity,)).fetchone()
+            self.assertEqual("resolved",row["status"])
+            self.assertEqual(64,len(row["decision_sha256"]))
+        with self.assertRaises(IntakeRejected):
+            bot._native_interactions.respond(owner,topic,allowed,identity,"approve","")
+
     def test_explicit_local_handoff_uses_completed_native_receipt_and_one_use_code(self):
         import io
         from tools.codex_assets.feishu_engineering_agent.handoff import issue,redeem
